@@ -25,6 +25,7 @@ type line =
   | Ds of int                    (* 0 で埋める *)
   | Align of int                 (* 番地がこの数の倍数になるまで 0 で埋める *)
   | Fit of int                   (* 続く n バイトが 256 バイト境界をまたぐなら、境界まで埋める *)
+  | Org of int                   (* ここから先の番地を n にする。出力は詰めたまま（ZMA の途中の org と同じ） *)
   | Equ of string * e            (* 名前に値を付ける *)
   | Rem of string                (* コメント *)
 
@@ -53,6 +54,9 @@ let rec show_arg ?(z = false) = function
   | X (r, e) -> r ^ "+" ^ show_e e
 
 let show_ins ?(z = false) (op, args) =
+  let args = match op, args with
+    | "jp", [ M (R r) ] when z -> [ R r ]                 (* 本物の ZMA は jp [hl] を受け付けず、jp hl と書く *)
+    | _ -> args in
   if args = [] then op else op ^ " " ^ String.concat "," (List.map (show_arg ~z) args)
 
 let show ?(z = false) = function
@@ -63,6 +67,7 @@ let show ?(z = false) = function
   | Ds n -> Printf.sprintf (if z then "    space %d" else "    ds %d") n
   | Align n -> Printf.sprintf "    align %d" n
   | Fit n -> Printf.sprintf "    fit %d" n
+  | Org n -> Printf.sprintf "    org 0x%x" n
   | Equ (l, e) -> if z then Printf.sprintf "%s := %s" l (show_e e) else Printf.sprintf "%s: equ %s" l (show_e e)
   | Rem s -> "; " ^ s
 
@@ -286,7 +291,8 @@ let assemble ?(org = 0) lines =
   let syms = Hashtbl.create 64 in
   let pass final =
     let buf = Buffer.create 1024 in
-    let pc () = org + Buffer.length buf in
+    let base = ref org in                                 (* 番地 = base + 出力の長さ *)
+    let pc () = !base + Buffer.length buf in
     let look s =
       match Hashtbl.find_opt syms s with
       | Some a -> a
@@ -308,6 +314,7 @@ let assemble ?(org = 0) lines =
         | Ds n -> for _ = 1 to n do byte 0 done
         | Align n -> while pc () mod n <> 0 do byte 0 done
         | Fit n -> if (pc () land 0xff) + n > 256 then while pc () land 0xff <> 0 do byte 0 done
+        | Org n -> base := n - Buffer.length buf
         | Equ (l, e) -> Hashtbl.replace syms l (v e)
         | Rem _ -> ())
       lines;

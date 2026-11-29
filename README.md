@@ -222,6 +222,11 @@ C:\hlang\hlc.exe main.hl
 | `hlc file.hl --report` | 関数ごとの大きさ、呼び出し規約、時間の上限、RAM の使い道を表示する |
 | `-O0` | 最適化しない（変数をすべてメモリに置く）。コンパイルは一瞬 |
 | `-r800` | 掛け算に R800 の命令（`mulub`、`muluw`）を使う。Z80 では動かない |
+| `hlc file.rom --dis` | 機械語を ZMA の書き方で逆アセンブルする |
+| `hlc file.rom --dis --ann file.hla [--asm]` | ラベル・コメント・データの形式を書いた注釈つきで逆アセンブルする。`--asm` は組み立て直せる形（[docs/13-annotations.md](docs/13-annotations.md)） |
+| `hlc extract file.asm file.hla` | 編集した `--asm` の出力から注釈を取り出す |
+| `hlc rename 旧 新 ファイル...` | ラベル名を変える |
+| `hlc split file.asm フォルダ` / `hlc join フォルダ file.asm` | 区切りでファイルに分ける／1 本に戻す |
 
 `hlcc`（C）:
 
@@ -298,6 +303,7 @@ Windows では、WSL2 の中（[docs/wsl.md](docs/wsl.md)）でも、ネイテ�
 - [docs/wsl.md](docs/wsl.md)：Windows（WSL）で使う
 - [docs/windows.md](docs/windows.md)：Windows のネイティブ（PowerShell）で使う
 - [docs/09-zma.md](docs/09-zma.md)：ZMA（HRA! さんのアセンブラ）の書き方を読む・書く
+- [docs/13-annotations.md](docs/13-annotations.md)：逆アセンブルにラベル・コメント・データの形式を付ける
 - [plan.md](plan.md)：計画と進み具合、残っていること
 - [concept.md](concept.md)：構想と、先行する実装の調査記録
 

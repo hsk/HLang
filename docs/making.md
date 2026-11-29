@@ -16,6 +16,7 @@ hlang は Z80 向けの小さなコンパイル言語です。この文書は、
 | [9. ZMA の書き方を読む・書く](09-zma.md) | HRA! さんの ZMA 互換の読み込み、マクロ、逆アセンブル | [src/zma.ml](../src/zma.ml), [src/dis.ml](../src/dis.ml) |
 | [10. C のサブセット（実測調査）](10-c-subset.md) | SDCC で書かれたゲーム 1 本のソースを数えて、受ける C の範囲を決める | — |
 | [11. C フロントエンド（hlcc）](11-c-frontend.md) | C を、C の意味のまま hlang の構文木に直し、同じバックエンドに通す | [src/cpp.ml](../src/cpp.ml), [src/cparse.ml](../src/cparse.ml), [src/clower.ml](../src/clower.ml), [src/casm.ml](../src/casm.ml), [bin/hlcc.ml](../bin/hlcc.ml) |
+| [13. 逆アセンブルに注釈をつける](13-annotations.md) | ラベル・コメント・データの形式、組み立て直し、注釈の取り出し | [src/ann.ml](../src/ann.ml) |
 
 ファイルごとの行数と機能の一覧は [12. ソースファイルと機能の対応表](12-source-map.md) にあります。
 

@@ -388,19 +388,25 @@ let rec go rd ctr env = function
 
 let no_file name = raise (Error ("INCLUDE や BINARY_LINK のファイルを読む手段がない: " ^ name))
 
-(* 戻り値は (org 指示があればその番地, 行) *)
+(* 戻り値は (org 指示があればその番地, 行)。
+   org の前にあるのが定数の定義だけなら、その org が開始番地。ほかの org は、そこから先の番地だけを変える（出力は詰めたまま） *)
 let parse ?(read = no_file) ?(defs = []) src =
   let env = { vars = []; consts = defs; macros = []; depth = 0 } in
-  let _, ls = go read (ref 0) env (lines_of src) in
-  match ls with
-  | (ln, t) :: rest when fst (word t) = "org" ->
-    let r = snd (word t) in
-    (match value env ln r with
-     | Some v -> Some v, List.concat_map (fun (l, t) -> parse_line l t) rest
-     | None -> err ln "org は数")
-  | _ ->
-    List.iter (fun (ln, t) -> if fst (word t) = "org" then err ln "org は先頭に 1 つだけ（途中の org には未対応）") ls;
-    None, List.concat_map (fun (l, t) -> parse_line l t) ls
+  let env', ls = go read (ref 0) env (lines_of src) in
+  let line (ln, t) =
+    let w, r = word t in
+    if w <> "org" then parse_line ln t
+    else match value env' ln r with
+      | Some v -> [ Org v ]
+      | None -> err ln "org は数"
+  in
+  let rec first = function
+    | (Equ _ | Rem _) :: rest -> first rest
+    | Org v :: _ -> Some v
+    | _ -> None
+  in
+  let lines = List.concat_map line ls in
+  first lines, lines
 
 (* 組み立てる。戻り値は (org, 機械語, ラベルの表) *)
 let assemble ?(org = 0) ?read ?defs src =

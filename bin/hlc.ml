@@ -13,19 +13,85 @@
      hlc file.zma           ZMA（.zma .asm .z80 .a80）を組み立てて file.bin を作る
                               --org N  開始番地（ファイルに org があればそちら）  -Dname=値  定数を決める  -Ipath  INCLUDE を探す所
      hlc file.bin --dis     機械語を ZMA の書き方で逆アセンブル（コメントに番地と機械語）
-                              --org N（.rom は 0x4000、それ以外は 0）  --db 始め-終わり  その範囲は命令でなく defb にする *)
+                              --org N（.rom は 0x4000、それ以外は 0）  --db 始め-終わり  その範囲は命令でなく defb にする
+     hlc file.rom --dis --ann a.hla   注釈（ラベル・コメント・データの形式。書き方は src/ann.ml）つきで逆アセンブル
+                              --asm  アセンブルし直せる ZMA の書き方で出す（コメントに番地と機械語）。飛び先などには L+番地の
+                                     ラベルを付ける（--no-auto でやめる。--ann がなくても使える）
+                              --mapper ascii8|ascii16|sega  バンクのある ROM（注釈の mapper と同じ）
+                              --bank-files  バンクごとに ; --- FILE: bankNN.asm --- の区切りを入れる
+                              --from N --count N  ファイルの位置 N から、N バイトだけ出す
+     hlc extract a.asm a.hla         編集した --asm の出力から注釈（ラベル・コメント・データの形式）を取り出して書く
+     hlc rename OLD NEW ファイル...   ラベル名を変える（.hla は label と data の行だけ、ほかはコメントと文字列の外だけ）
+     hlc split a.asm src             区切り（; --- FILE: 名前 ---）で src/*.asm と src/main.asm（include の並び）に分ける
+     hlc join src a.asm              src/main.asm の include を展開して 1 本に戻す。hlc src/main.asm はそのまま組み立てられる *)
 
 open Hlang
 
+let slurp f =
+  try In_channel.with_open_bin f In_channel.input_all
+  with Sys_error m -> prerr_endline m; exit 1
+let spit f s = Out_channel.with_open_bin f (fun oc -> output_string oc s)
+
+(* 注釈の誤りは ファイル:行: 内容 の形で出して終わる *)
+let with_ann file f =
+  try f () with Ann.Error (ln, m) ->
+    if ln > 0 then Printf.eprintf "%s:%d: %s\n" file ln m else Printf.eprintf "%s\n" m;
+    exit 1
+
+(* 注釈を扱うコマンド（extract rename split join）。当てはまらなければ false *)
+let tool = function
+  | [ "extract"; src; hla ] ->
+    let old = if Sys.file_exists hla then slurp hla else "" in
+    let text = with_ann hla (fun () -> Ann.extract ~old (slurp src)) in
+    with_ann hla (fun () -> ignore (Ann.parse text));       (* 取り出した名前などが読めることを確かめてから書く *)
+    spit hla text;
+    let count w = List.length (List.filter (String.starts_with ~prefix:w) (String.split_on_char '\n' text)) in
+    Printf.printf "%s: label %d、comment %d、data %d\n" hla (count "label ") (count "comment ") (count "data ");
+    true
+  | "rename" :: old :: nw :: (_ :: _ as files) ->
+    (* 全部のファイルが通ってから書く *)
+    let done_ = List.map (fun f ->
+        with_ann f (fun () ->
+            let text = slurp f in
+            f, if Filename.check_suffix f ".hla" then Ann.rename_ann ~old ~nw text
+            else Ann.rename_source ~old ~nw text)) files in
+    List.iter (fun (f, (text, n)) -> if n > 0 then (spit f text; Printf.printf "%s: %d か所\n" f n)) done_;
+    if List.for_all (fun (_, (_, n)) -> n = 0) done_ then (Printf.eprintf "%s は見つかりません\n" old; exit 1);
+    true
+  | [ "split"; src; dir ] ->
+    let main, parts = with_ann src (fun () -> Ann.split (slurp src)) in
+    if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
+    spit (Filename.concat dir "main.asm") main;
+    List.iter (fun (n, body) -> spit (Filename.concat dir n) body) parts;
+    Printf.printf "%s: main.asm と %d ファイルに分けました\n" dir (List.length parts);
+    true
+  | [ "join"; dir; out ] ->
+    let main = Filename.concat dir "main.asm" in
+    let text = with_ann main (fun () -> Ann.join ~read:(fun n -> slurp (Filename.concat dir n)) (slurp main)) in
+    spit out text;
+    Printf.printf "%s: %s を結合しました\n" out dir;
+    true
+  | _ -> false
+
 let () =
+  if tool (List.tl (Array.to_list Sys.argv)) then exit 0;
   let file = ref "" and mode = ref "rom" and opt = ref true and target = ref msx in
   let org = ref None and data = ref [] and defs = ref [] and incs = ref [] in
+  let dis = ref false and ann = ref None and mapper = ref None and auto = ref true and bank_files = ref false in
+  let from = ref None and count = ref None in
   let rec args = function
     | [] -> ()
     | "-O0" :: r -> opt := false; args r
     | "-sms" :: r -> target := sms; args r
     | "-r800" :: r -> Alloc.r800 := true; Z80.r800 := true; args r
     | "--org" :: v :: r -> org := Some (int_of_string v); args r
+    | "--dis" :: r -> dis := true; args r
+    | "--ann" :: v :: r -> ann := Some v; args r
+    | "--mapper" :: v :: r -> mapper := Some v; args r
+    | "--no-auto" :: r -> auto := false; args r
+    | "--bank-files" :: r -> bank_files := true; args r
+    | "--from" :: v :: r -> from := Some (int_of_string v); args r
+    | "--count" :: v :: r -> count := Some (int_of_string v); args r
     | "--db" :: v :: r -> Scanf.sscanf v "%i-%i" (fun a b -> data := (a, b) :: !data); args r
     | a :: r when String.starts_with ~prefix:"-D" a ->
       Scanf.sscanf (String.sub a 2 (String.length a - 2)) "%[^=]=%i" (fun k v -> defs := (k, v) :: !defs); args r
@@ -35,12 +101,6 @@ let () =
   in
   args (List.tl (Array.to_list Sys.argv));
   if !file = "" then (prerr_endline "使い方: hlc file.hl [--asm|--ir|--list|--run]"; exit 2);
-  let slurp f =
-    let ic = open_in_bin f in
-    let s = really_input_string ic (in_channel_length ic) in
-    close_in ic;
-    s
-  in
   (* import "x.hl" は、元のファイルの隣、その隣の lib/、環境変数 HLANG_LIB の順に探す *)
   let dir = Filename.dirname !file in
   let read f =
@@ -52,10 +112,22 @@ let () =
   in
   let ext = String.lowercase_ascii (Filename.extension !file) in
   let fail line msg = Printf.eprintf "%s%s\n" (if line > 0 then Printf.sprintf "%s:%d: " !file line else "") msg; exit 1 in
-  if !mode = "dis" then begin
+  if !dis then begin
     let bin = slurp !file in
-    let org = match !org with Some o -> o | None -> if ext = ".rom" then 0x4000 else 0 in
-    print_string (Dis.zma ~org ~data:!data bin);
+    let default_org = if ext = ".rom" then 0x4000 else 0 in
+    let asm = !mode = "asm" in
+    if !ann = None && !mapper = None && !from = None && !count = None && !auto && not !bank_files && not asm then
+      print_string (Dis.zma ~org:(Option.value !org ~default:default_org) ~data:!data bin)
+    else begin
+      let name = Option.value !ann ~default:"" in
+      let lines, warns = with_ann name (fun () ->
+          let t = match !ann with Some f -> Ann.parse (slurp f) | None -> Ann.empty in
+          let from = Option.value !from ~default:0 in
+          Ann.run t ~asm ~auto:!auto ~bank_files:!bank_files ?org:!org ?mapper:!mapper ~default_org ~data:!data
+            ~from ?stop:(Option.map (fun c -> from + c) !count) bin) in
+      List.iter print_endline lines;
+      List.iter (fun w -> Printf.eprintf "警告: %s\n" w) warns
+    end;
     exit 0
   end;
   if List.mem ext [ ".zma"; ".asm"; ".z80"; ".a80" ] then begin

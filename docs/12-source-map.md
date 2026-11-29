@@ -18,7 +18,8 @@
 | [src/asm.ml](../src/asm.ml) | 320 | Z80 アセンブラ。命令をデータで持ち、機械語とテキストにする | [02](02-assembler.md) |
 | [src/dis.ml](../src/dis.ml) | 193 | 逆アセンブラ。アセンブラの逆関数（往復で両方を検査） | [02](02-assembler.md) |
 | [src/cost.ml](../src/cost.ml) | 78 | 命令のコスト。組み立てた長さと、エミュレータで測った時間 | [02](02-assembler.md) |
-| [src/zma.ml](../src/zma.ml) | 410 | ZMA 互換の書き方を読む（マクロ、REPEAT、IF、SCOPE） | [09](09-zma.md) |
+| [src/zma.ml](../src/zma.ml) | 416 | ZMA 互換の書き方を読む（マクロ、REPEAT、IF、SCOPE） | [09](09-zma.md) |
+| [src/ann.ml](../src/ann.ml) | 836 | 逆アセンブルの注釈（ラベル・コメント・データの形式・バンク）、注釈の取り出し、改名、分割 | [13](13-annotations.md) |
 
 ## 言語の表側（字句 → 型検査）
 
@@ -93,6 +94,7 @@
 | [test/tstates.ml](../test/tstates.ml) | 19 | 全公式命令の T ステート表を出す（他の資料との突き合わせ用） |
 | [test/t_asm.ml](../test/t_asm.ml) | 89 | アセンブラと逆アセンブラの往復、外部 z80asm との一致 |
 | [test/t_zma.ml](../test/t_zma.ml) | 125 | ZMA の読み込みと逆アセンブルの往復 |
+| [test/t_ann.ml](../test/t_ann.ml) | 160 | 注釈つきの逆アセンブル。組み立て直しと、取り出しの往復 |
 | [test/t_lang.ml](../test/t_lang.ml) | 1087 | 言語。インタプリタとエミュレータの出力一致、乱数プログラム |
 | [test/t_c.ml](../test/t_c.ml) | 55 | C フロントエンド。`test/c/*.c` を clang の出力と比べる |
 | [test/t_sms.ml](../test/t_sms.ml) | 97 | SMS の VDP・PSG・パッドを模して走らせる |

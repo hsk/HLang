@@ -2,6 +2,7 @@
 
 module Asm = Asm
 module Dis = Dis
+module Ann = Ann
 module Zma = Zma
 
 module Cost = Cost
