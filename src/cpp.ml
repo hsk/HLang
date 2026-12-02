@@ -293,6 +293,9 @@ let eval_if ln ts =
 
 let files : string list ref = ref []
 
+(* コマンドラインの -D。(名前, 値) *)
+let defs : (string * string) list ref = ref []
+
 let where line = (try List.nth !files (line / 100000) with _ -> ""), line mod 100000
 
 (* read: 探すディレクトリとファイル名から、見つかればそのパスと中身 *)
@@ -300,7 +303,7 @@ let where line = (try List.nth !files (line / 100000) with _ -> ""), line mod 10
 let run ~(read : string list -> string -> (string * string) option) ~incs path src =
   Hashtbl.reset macros;
   List.iter (fun (k, v) -> Hashtbl.replace macros k (Obj [ { k = Num v; ln = 0; sp = true; hide = [] } ]))
-    [ "__SDCC", "1"; "__SDCC_z80", "1"; "__HLCC__", "1" ];
+    ([ "__SDCC", "1"; "__SDCC_z80", "1"; "__HLCC__", "1" ] @ !defs);
   let out = ref [] in
   let rec file path src =
     files := !files @ [ path ];
@@ -371,6 +374,9 @@ let run ~(read : string list -> string -> (string * string) option) ~incs path s
              if Filename.check_suffix name ".hl" then
                (* hlang のファイル: hlang のライブラリとして取り込む印を出す *)
                out := List.rev_append [ { k = Id "__hl_import"; ln; sp = true; hide = [] }; { k = Str name; ln; sp = true; hide = [] };
+                                        { k = P ";"; ln; sp = false; hide = [] } ] !out
+             else if sys && name = "stdio.h" then
+               out := List.rev_append [ { k = Id "__hl_import"; ln; sp = true; hide = [] }; { k = Str "stdio.hl"; ln; sp = true; hide = [] };
                                         { k = P ";"; ln; sp = false; hide = [] } ] !out
              else if sys && List.mem name [ "stdint.h"; "stdbool.h"; "stddef.h" ] then ()   (* 型は組み込み *)
              else begin

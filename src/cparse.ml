@@ -76,6 +76,7 @@ let err = Ast.err
 (* 組み込みの型名。SDCC の char は符号なし *)
 let builtin_types = [
   "uint8_t", Int (false, 1); "int8_t", Int (true, 1); "uint16_t", Int (false, 2); "int16_t", Int (true, 2);
+  "uint32_t", Int (false, 4); "int32_t", Int (true, 4);
   "bool", Int (false, 1); "_Bool", Int (false, 1); "size_t", Int (false, 2);
 ]
 
@@ -109,12 +110,12 @@ let parse (ts : tok array) : top list =
   (* ---- 式 ---- *)
   let num_of s =
     let l = String.lowercase_ascii s in
-    let uns = String.contains l 'u' in
+    let uns = String.contains l 'u' and lng = String.contains l 'l' in
     let core = String.concat "" (String.split_on_char 'u' (String.concat "" (String.split_on_char 'l' l))) in
     let hexlike = String.length core > 1 && core.[0] = '0' in
     let core = if String.length core > 1 && core.[0] = '0' && core.[1] >= '0' && core.[1] <= '9' then "0o" ^ String.sub core 1 (String.length core - 1) else core in
     match int_of_string_opt core with
-    | Some v -> v, uns || (hexlike && v > 0x7fff)
+    | Some v -> v, uns || (hexlike && v > 0x7fff), lng
     | None -> err (ln ()) "数が読めない: %s" s
   in
   let rec expr () =
@@ -194,7 +195,11 @@ let parse (ts : tok array) : top list =
     let n = ln () in
     match peek () with
     | P "#" when (match peek2 () with Num _ -> true | _ -> false) -> adv (); primary ()   (* SDCC の #0x10 *)
-    | Num s -> adv (); let v, u = num_of s in { e = Num (v, u); ln = n }
+    | Num s ->
+      adv ();
+      let v, u, lng = num_of s in
+      let e = { e = Num (v, u); ln = n } in
+      if lng then { e = Cast (Int (u, 4), e); ln = n } else e         (* 5L は (long)5 *)
     | Cpp.Chr c -> adv (); { e = Chr c; ln = n }
     | Cpp.Str s ->
       adv ();
@@ -229,7 +234,7 @@ let parse (ts : tok array) : top list =
       | Id "char" -> adv (); size := Some 1; loop ()
       | Id "short" -> adv (); size := Some 2; loop ()
       | Id "int" -> adv (); (if !size = None then size := Some 2); loop ()
-      | Id "long" -> err (ln ()) "long（32bit）は未対応"
+      | Id "long" -> adv (); (if !size = Some 4 then err (ln ()) "long long（64bit）は未対応"); size := Some 4; loop ()
       | Id ("float" | "double") -> err (ln ()) "浮動小数点は未対応"
       | Id "void" -> adv (); set_base Void; loop ()
       | Id (("struct" | "union") as k) -> adv (); set_base (record (k = "union")); loop ()

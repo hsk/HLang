@@ -4,6 +4,8 @@ module Asm = Asm
 module Dis = Dis
 module Ann = Ann
 module Zma = Zma
+module Cpp = Cpp
+module Clower = Clower
 
 module Cost = Cost
 module Ast = Ast
@@ -27,7 +29,13 @@ let msx : Alloc.target = {
   org = 0x4000;
   ram = 0xe000;
   head = Asm.[ Db [ Num 0x41; Num 0x42 ]; Dw [ Sym "start" ]; Ds 12 ];
+  exit = Asm.[ Ins ("di", []); Ins ("halt", []) ];
 }
+
+(* MSX-DOS の .COM: 0x100 から。ヘッダはなく、main から戻ったら 0 番地（DOS に戻る）へ飛ぶ。
+   スタックは DOS が決めてくれている。変数は 0xc000 から（プログラムは 0xc000 に届くまで）。 *)
+let com : Alloc.target =
+  { org = 0x100; ram = 0xc000; head = []; exit = Asm.[ Ins ("jp", [ I (Num 0) ]) ] }
 
 (* 16KB に入らないときは 32KB（0x4000〜0xbfff）にする。BIOS が開くのは 0x4000〜0x7fff（ページ 1）だけなので、
    ヘッダのすぐ後ろに、自分のスロットをページ 2 にも出すコードを置く。
@@ -83,7 +91,7 @@ let sms : Alloc.target =
     @ [ ins "ei" []; ins "ret" [] ]
   in
   let size l = String.length (fst (assemble ~org:0 (Label "start" :: l))) in
-  { org = 0; ram = 0xc000;
+  { org = 0; ram = 0xc000; exit = msx.exit;
     head = boot @ [ Ds (0x38 - size boot) ] @ irq @ [ Ds (0x66 - 0x38 - size irq); ins "retn" [] ] }
 
 type result = {
@@ -98,7 +106,11 @@ type result = {
 
 (* エミュレータで走らせる。extern 関数は ext が肩代わりする（参照インタプリタと同じ形）。 *)
 let run ?limit ?io r ~ext =
-  Run.exec ?limit ?io ~org:r.org ~start:(List.assoc "start" r.syms) r.bin (Run.traps r.prog.exts ext)
+  (* プログラム自身の置き場所（.COM は 0x100 から）にある BIOS の番地は、わなにしない。.COM が 0 番地へ飛んだら終わり *)
+  let inside a = a >= r.org && a < r.org + String.length r.bin in
+  let traps = List.filter (fun (a, _) -> not (inside a)) (Run.traps r.prog.exts ext) in
+  let traps = if r.org = 0x100 then (0, fun (s : Z80.t) -> s.halt <- true) :: traps else traps in
+  Run.exec ?limit ?io ~org:r.org ~start:(List.assoc "start" r.syms) r.bin traps
 
 (* import をたどって、1 つの構文木にする。read はファイル名から中身を返す。同じファイルは 1 回だけ読む。
    行番号はファイルごとに 100000 ずつずらしてあり、where でファイル名と行に戻せる。 *)
@@ -185,8 +197,19 @@ let compile_c ?target ?opt ~(read : string -> string option) ~(hl_read : string 
   let tops = Clower.program ~hl_sigs:(fun f -> sigs (ref []) f) ctops in
   (* hlang のファイルを取り込む。行番号は C のファイルの続きから *)
   files := !Cpp.files;
-  let tops = List.concat_map (function Ast.Import (f, _) -> load hl_read f | t -> [ t ]) tops in
-  build ?target ?opt tops
+  let cnames = List.filter_map (function Ast.Fn (f, _) -> Some f.Ast.name | Ast.AsmFn (n, _, _, _, _) -> Some n | _ -> None) tops in
+  (* .hl の関数と C の関数が同じ名前なら、C が勝つ。.hl の方は「名前.hl」にして、.hl の中の呼び出しもそちらへ向ける *)
+  let hl_tops = List.concat_map (function Ast.Import (f, _) -> load hl_read f | _ -> []) tops in
+  let ren g = if List.mem g cnames then g ^ ".hl" else g in
+  let hl_tops =
+    List.map
+      (function
+        | Ast.Fn (f, ln) -> Ast.Fn ({ f with name = ren f.name; body = List.map (Clower.map_s ren) f.body }, ln)
+        | Ast.Extern (n, a, r, e, c, ln) -> Ast.Extern (ren n, a, r, e, c, ln)
+        | t -> t)
+      hl_tops
+  in
+  build ?target ?opt (List.filter (function Ast.Import _ -> false | _ -> true) tops @ hl_tops)
 
 (* ROM イメージ。余りは 0xff で埋める。MSX は 16KB（入らなければ 32KB）。
    SMS は 32KB で、最後の 16 バイトに "TMR SEGA" の印と、そこまでの全バイトの和を置く（海外版の本体が起動時に調べる）。 *)
@@ -195,7 +218,8 @@ let rom r =
     if String.length r.bin > size then raise (Ast.Error (0, "ROM に入りきらない"));
     r.bin ^ String.make (size - String.length r.bin) '\xff'
   in
-  if r.target == msx32 then fill 0x8000
+  if r.target == com then (if 0x100 + String.length r.bin > com.ram then raise (Ast.Error (0, ".COM が大きすぎる（0xc000 まで）")); r.bin)
+  else if r.target == msx32 then fill 0x8000
   else if r.target == msx8 then fill (if String.length r.bin > 0x6000 then 0x8000 else 0x6000)
   else if r.target != sms then fill 0x4000
   else begin

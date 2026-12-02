@@ -1,0 +1,33 @@
+// C の stdio.h の一部。#include <stdio.h> で使う。文字は BIOS の CHPUT で画面に出す（ROM でも MS-DOS でも動く）。
+// printf は hlcc が書式の文字列（リテラルだけ）を見て、ここの関数の呼び出しに直す。可変長引数は要らない。
+import "msx.hl"
+
+fn putchar(c: u8) { if c == 10 { chput(13) }  chput(c) }
+fn puts(s: u16) { while mem[s] != 0 { putchar(mem[s])  s += 1 }  putchar(10) }
+fn printstr(s: u16) { while mem[s] != 0 { putchar(mem[s])  s += 1 } }
+
+fn fill(n: u8, c: u8) { while n != 0 { chput(c)  n -= 1 } }
+fn digits(v: u16) -> u8 { var n: u8 = 1  while v >= 10 { v = v / 10  n += 1 }  return n }
+
+// 10 進。w は最小の幅、z が 1 なら 0 で埋める。neg なら先頭に - を付ける。
+fn print_dec(v: u16, neg: u8, w: u8, z: u8) {
+  var n = digits(v) + neg
+  if z == 0 && w > n { fill(w - n, ' ') }
+  if neg != 0 { chput('-') }
+  if z != 0 && w > n { fill(w - n, '0') }
+  print_u16(v)
+}
+fn print_int(v: i16, w: u8, z: u8) { if v < 0 { v = -v  print_dec(v as u16, 1, w, z) } else { print_dec(v as u16, 0, w, z) } }
+
+fn hexdig(d: u8) { d = d & 15  if d < 10 { chput('0' + d) } else { chput('a' - 10 + d) } }
+fn print_hex(v: u16, w: u8, z: u8) {
+  var n: u8 = 1
+  if v >= 16 { n = 2 }
+  if v >= 256 { n = 3 }
+  if v >= 4096 { n = 4 }
+  if w > n { var c: u8 = ' '  if z != 0 { c = '0' }  fill(w - n, c) }
+  if n == 4 { hexdig((v >> 12) as u8) }
+  if n >= 3 { hexdig((v >> 8) as u8) }
+  if n >= 2 { hexdig((v >> 4) as u8) }
+  hexdig(v as u8)
+}

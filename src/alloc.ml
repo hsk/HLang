@@ -564,6 +564,7 @@ type target = {
   org : int;                     (* プログラムを置く番地 *)
   ram : int;                     (* 変数を置く番地 *)
   head : line list;              (* 先頭に置くもの（ROM ヘッダなど） *)
+  exit : line list;              (* main から戻ったあとの処理 *)
 }
 
 (* 項が名前で指しているもの: 呼ぶ関数と、番地を使う関数・タスク *)
@@ -769,7 +770,7 @@ let program1 ?hint ~opt (tg : target) (p : Check.prog) (fns : Ir.fn list) : line
   in
   tg.head
   @ [ Label "start" ] @ clear @ init
-  @ [ Ins ("call", [ I (Sym "main") ]); Ins ("di", []); Ins ("halt", []) ]
+  @ [ Ins ("call", [ I (Sym "main") ]) ] @ tg.exit
   @ !code @ strs @ datas @ !tables @ luts @ List.rev equs
 
 (* 呼び出し規約は、呼ばれる側から順に、その関数のコードだけを見て決まる。呼ぶ側で値を移す手間（HL から IX へ

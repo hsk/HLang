@@ -20,6 +20,7 @@ let collector () =
   let ext name args =
     (match name, args with
      | "out", [ c ] -> Buffer.add_char b (Char.chr (c land 0xff))
+     | "chput", [ c ] -> if c <> 13 then Buffer.add_char b (Char.chr (c land 0xff))     (* stdio.h の \n は CR LF で出る *)
      | "outh", [ v ] -> Printf.bprintf b "%04x " v
      | _ -> ());
     0
@@ -33,7 +34,7 @@ let () =
     (fun f ->
       let path = Filename.concat dir f in
       let want = slurp (Filename.remove_extension path ^ ".out") in
-      let compile opt = compile_c ~opt ~read ~hl_read:(fun h -> slurp (Filename.concat dir h)) ~incs:[] [ path ] in
+      let compile opt = compile_c ~opt ~read ~hl_read:(fun h -> slurp (List.find Sys.file_exists (List.map (fun d -> Filename.concat d h) [ dir; "../lib" ]))) ~incs:[] [ path ] in
       let check what got = if got <> want then (incr bad; Printf.printf "%s（%s）が違う:\n  期待 %S\n  結果 %S\n" f what want got) in
       match compile false, compile true with
       | exception Ast.Error (l, m) -> incr bad; let file, l = where l in Printf.printf "%s:%d: %s\n" file l m

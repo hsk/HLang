@@ -34,6 +34,7 @@ type env = {
   mutable brk : [ `Loop | `Switch ] list;
   mutable tu : int;                               (* いま見ている .c ファイルの番号 *)
   ren : (int * string, string) Hashtbl.t;         (* (ファイル, static の名前) -> 付け直した名前 *)
+  mutable long_used : bool;                       (* long を使った（lib/long.hl を取り込む） *)
 }
 
 let mk ln x : int A.expr = { A.x; a = ln }
@@ -74,6 +75,7 @@ let rec member ln tag f =
 let field ln tag f = match member ln tag f with Some x -> x | None -> err ln "%s に %s というメンバーはない" tag f
 
 let hl ln = function
+  | Int (_, 4) -> A.U16                  (* long の値は、4 バイトの置き場所の番地（構造体と同じ） *)
   | Int (false, 1) -> A.U8
   | Int (true, 1) -> A.I8
   | Int (false, _) -> A.U16
@@ -93,14 +95,21 @@ let of_hl = function
 let decay = function Arr (t, _) -> Ptr t | Fn _ -> Ptr Void | t -> t
 let is_int = function Int _ -> true | _ -> false
 let is_ptr = function Ptr _ | Arr _ | Fn _ -> true | _ -> false
+let long = Int (true, 4) and ulong = Int (false, 4)
+let is_long = function Int (_, 4) -> true | _ -> false
 let promote = function Int (_, 1) -> i16t | t -> t
-let usual a b = match promote a, promote b with Int (false, 2), _ | _, Int (false, 2) -> u16t | _ -> i16t
+let usual a b =
+  match promote a, promote b with
+  | Int (_, 4), Int (_, 4) -> if a = ulong || b = ulong then ulong else long
+  | (Int (_, 4) as x), _ | _, (Int (_, 4) as x) -> x
+  | Int (false, 2), _ | _, Int (false, 2) -> u16t
+  | _ -> i16t
 
 let elem ln = function
   | Ptr t | Arr (t, _) -> t
   | t -> ignore t; err ln "ポインタでも配列でもない"
 
-let lit_ty n u = if u || n > 0x7fff then u16t else i16t
+let lit_ty n u = if n > 0xffff then (if n > 0x7fffffff then ulong else long) else if u || n > 0x7fff then u16t else i16t
 
 (* ---- 名前 ---- *)
 
@@ -131,6 +140,30 @@ let collect env f =
   env.pre <- saved;
   p, r
 
+(* ---- long（32 ビット）----
+   long の値は 4 バイト（下位から）の置き場所で、式の値はその番地（構造体と同じ形）。変数、配列の要素、構造体のメンバーは
+   メモリにあるので、番地がそのまま値になる。計算の結果は、関数ごとの固定の 4 バイト（l_… の一時置き場）に置く。
+   足し算などは lib/long.hl の関数（l_add など）を呼ぶ。遅いが、16 ビットを超える数が少しだけ要る所には足りる。 *)
+
+(* 計算の結果を置く 4 バイト。式の番地を返す *)
+let ltmp env ln =
+  env.long_used <- true;
+  env.n <- env.n + 1;
+  let l = Printf.sprintf "%s.l%d" env.fname env.n in
+  env.tops <- A.Array (l, A.U8, int ln 4, ln) :: env.tops;
+  mk ln (A.Addr l)
+
+(* 定数の long。ROM の表（同じ値は 1 つ） *)
+let lconst env ln n =
+  env.long_used <- true;
+  let l = Printf.sprintf "lc.%08x" (n land 0xffffffff) in
+  if not (List.exists (function A.Data (x, _, _, _) -> x = l | _ -> false) env.tops) then
+    env.tops <- A.Data (l, A.U8, List.init 4 (fun k -> int ln ((n lsr (8 * k)) land 0xff)), ln) :: env.tops;
+  mk ln (A.Addr l)
+
+let lcall env ln g args = emit env (A.Do (mk ln (A.Call (g, args))))
+let lcopy env ln d s = lcall env ln "copy" [ d; s; int ln 4 ]
+
 (* ---- 定数式 ---- *)
 
 let rec cval env (e : expr) =
@@ -156,7 +189,7 @@ let rec cval env (e : expr) =
         | _ -> None)
      | _ -> None)
   | Cast (Int (s, n), a) ->
-    Option.map (fun v -> let m = if n = 1 then 0xff else 0xffff in let v = v land m in if s && v > m / 2 then v - m - 1 else v) (c a)
+    Option.map (fun v -> let m = (match n with 1 -> 0xff | 4 -> 0xffffffff | _ -> 0xffff) in let v = v land m in if s && v > m / 2 then v - m - 1 else v) (c a)
   | SizeT t -> Some (size e.ln t)
   | SizeE x -> Some (size e.ln (ty_lv env x))
   | Cond (a, b, d) -> (match c a with Some 0 -> c d | Some _ -> c b | None -> None)
@@ -279,6 +312,13 @@ let scale ln x s =
 (* v を C の型 t に変える *)
 let conv ln (v : v) t =
   if t = Void then err ln "void へは変換できない";
+  if is_long t && not (is_long v.t) then err ln "内部の誤り: long への変換は to_ty を通す";
+  if is_long v.t && not (is_long t) then begin
+    (* long から小さい型へ: 下位のバイトだけ読む *)
+    let m = if size ln t = 1 then A.U8 else A.U16 in
+    let x = mk ln (A.Mem (m, v.x)) in
+    { x = (if hl ln t = m then x else mk ln (A.Cast (hl ln t, x))); t }
+  end else
   match v.x.x with
   | A.Int n ->
     let m = if size ln t = 1 then 0xff else 0xffff in
@@ -326,7 +366,7 @@ let rec lv env (e : expr) : lval =
 and load ln = function
   | LV (h, t) -> { x = mk ln (A.Var h); t }
   | LM (a, (Arr (t, _))) -> { x = a; t = Ptr t }
-  | LM (a, (Rec _ as t)) -> { x = a; t }
+  | LM (a, ((Rec _ | Int (_, 4)) as t)) -> { x = a; t }
   | LM (a, (Fn _)) -> { x = a; t = Ptr Void }
   | LM (a, t) -> { x = mk ln (A.Mem (hl ln t, a)); t }
 
@@ -338,7 +378,8 @@ and rv env (e : expr) : v =
   match cval env e with
   | Some n when (match e.e with Id _ | Num _ | Chr _ | Bin _ | Un _ | Cast _ | SizeT _ | SizeE _ -> true | _ -> false) ->
     let t = match e.e with Cast (t, _) -> t | _ -> (match ty env e with Int _ as t -> t | _ -> lit_ty n false) in
-    { x = int ln (n land (if size ln t = 1 then 0xff else 0xffff)); t }
+    if is_long t then { x = lconst env ln n; t }
+    else { x = int ln (n land (if size ln t = 1 then 0xff else 0xffff)); t }
   | _ ->
   match e.e with
   | Num (n, u) -> { x = int ln (n land 0xffff); t = lit_ty n u }
@@ -347,7 +388,7 @@ and rv env (e : expr) : v =
   | Id x when lookup env ln x = None ->
     if Hashtbl.mem env.funs (rn env x) || Hashtbl.mem env.hfuns x then { x = mk ln (A.Addr (rn env x)); t = Ptr Void }
     else err ln "知らない名前: %s" x
-  | Un ("*", { e = Post (o, q); _ }) when is_int (elem ln (ty env q)) || is_ptr (elem ln (ty env q)) ->
+  | Un ("*", { e = Post (o, q); _ }) when (is_int (elem ln (ty env q)) && not (is_long (elem ln (ty env q)))) || is_ptr (elem ln (ty env q)) ->
     (* *p++ は、読んでから進める（hlang の next(p) と同じ形。HL で歩ける） *)
     let p' = rv env q in
     let t = elem ln p'.t in
@@ -365,12 +406,22 @@ and rv env (e : expr) : v =
        | LV _ -> err ln "番地を取れない（内部の誤り）")
   | Un ("+", a) -> promote_v ln (rv env a)
   | Un ("!", _) -> bool_int env ln (cond env e)
+  | Un (o, a) when (o = "-" || o = "~") && is_long (ty env a) ->
+    let la = to_long env ln (rv env a) in
+    let d = ltmp env ln in
+    lcall env ln (if o = "-" then "l_neg" else "l_not") [ d; la ];
+    { x = d; t = ty env a }
   | Un (o, a) when o = "-" || o = "~" -> let a = promote_v ln (rv env a) in { x = mk ln (A.Un (o, a.x)); t = a.t }
   | Un (o, _) -> err ln "知らない単項演算: %s" o
   | Bin (("==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"), _, _) -> bool_int env ln (cond env e)
   | Bin (o, a, b) -> arith env ln o a b
   | Asg (o, l, r) -> assign env ln o l r true
   | Pre (o, l) -> assign env ln (if o = "++" then "+=" else "-=") l { e = Num (1, false); ln } true
+  | Post (o, l) when is_long (ty env l) ->
+    let d = ltmp env ln in
+    lcopy env ln d (load ln (lv env l)).x;
+    ignore (assign env ln (if o = "++" then "+=" else "-=") l { e = Num (1, false); ln } false);
+    { x = d; t = ty env l }
   | Post (o, l) ->
     let old = load ln (lv env l) in
     let t = tmp env in
@@ -381,6 +432,7 @@ and rv env (e : expr) : v =
     (match call env ln f args with
      | x, Void -> ignore x; err ln "値のない関数を式に使った"
      | x, t -> { x; t })
+  | Cast (t, a) when is_long t -> { x = to_ty env a t; t }
   | Cast (t, a) -> if is_int t && size ln t = 1 && is_int (ty env a) then { x = (conv ln { x = rv8 env a; t = u8t } t).x; t } else conv ln (rv env a) t
   | SizeT _ | SizeE _ -> assert false                    (* cval で済む *)
   | Cond (c, a, b) ->
@@ -392,7 +444,7 @@ and rv env (e : expr) : v =
     let pb, xb = collect env (fun () -> to_ty env b t) in
     emit env (A.If (c, pa @ [ A.Set (mk ln (A.Var h), xa) ], pb @ [ A.Set (mk ln (A.Var h), xb) ]));
     { x = mk ln (A.Var h); t }
-  | Comma (a, b) -> effect env a; rv env b
+  | Comma (a, b) -> eff env a; rv env b
 
 (* 条件（真偽）を 0 / 1 の値にする *)
 and bool_int env ln c =
@@ -404,6 +456,7 @@ and bool_int env ln c =
 (* 足し算などの 2 項演算（比較以外） *)
 and arith env ln o a b =
   let ta = ty env a and tb = ty env b in
+  if (is_long ta || is_long tb) && not (is_ptr ta || is_ptr tb) then long_arith env ln o a b else
   match o with
   | ("+" | "-") when is_ptr ta && is_int tb ->
     let p = rv env a and i = promote_v ln (rv env b) in
@@ -437,6 +490,68 @@ and arith env ln o a b =
     let a' = conv ln (rv env a) t and b' = conv ln (rv env b) t in
     { x = mk ln (A.Bin (o, a'.x, b'.x)); t }
 
+(* long の演算の関数の名前 *)
+and lname ln o t =
+  match o with
+  | "+" -> "l_add" | "-" -> "l_sub" | "*" -> "l_mul" | "&" -> "l_and" | "|" -> "l_or" | "^" -> "l_xor"
+  | "/" -> if t = long then "l_divs" else "l_divu"
+  | "%" -> if t = long then "l_mods" else "l_modu"
+  | "<<" -> "l_shl"
+  | ">>" -> if t = long then "l_sar" else "l_shr"
+  | _ -> err ln "long には使えない演算: %s" o
+
+(* 整数の値を long（4 バイトの置き場所の番地）にする *)
+and to_long env ln (v : v) : int A.expr =
+  if is_long v.t then v.x
+  else begin
+    let v = { v with t = decay v.t } in
+    let v = if is_ptr v.t then conv ln v u16t else promote_v ln v in
+    match v.x.x with
+    | A.Int n -> lconst env ln (if v.t = i16t && n land 0x8000 <> 0 then n - 0x10000 else n)
+    | _ ->
+      let d = ltmp env ln in
+      lcall env ln (if v.t = i16t then "l_from_s" else "l_from_u") [ d; v.x ];
+      d
+  end
+
+and long_arith env ln o a b =
+  let ta = ty env a and tb = ty env b in
+  match o with
+  | "<<" | ">>" ->
+    let t = promote ta in
+    let la = to_long env ln (rv env a) in
+    let n = to_ty env b u8t in
+    let d = ltmp env ln in
+    lcall env ln (lname ln o t) [ d; la; n ];
+    { x = d; t }
+  | _ ->
+    let t = usual ta tb in
+    let la = to_long env ln (rv env a) in
+    let lb = to_long env ln (rv env b) in
+    let d = ltmp env ln in
+    lcall env ln (lname ln o t) [ d; la; lb ];
+    { x = d; t }
+
+(* long への代入。= は写す。+= などは、置き場所に直接計算する *)
+and assign_long env ln o l r value : v =
+  let t = ty env l in
+  let dst_of target = match target with LM (a, _) -> a | LV _ -> err ln "内部の誤り: long が変数にある" in
+  let dst =
+    if o = "=" then begin
+      let x = to_ty env r t in
+      let dst = dst_of (lv env l) in
+      lcopy env ln dst x;
+      dst
+    end else begin
+      let op = String.sub o 0 (String.length o - 1) in
+      let rhs, tr = if op = "<<" || op = ">>" then to_ty env r u8t, t else to_long env ln (rv env r), ty env r in
+      let dst = dst_of (lv env l) in
+      lcall env ln (lname ln op (usual t tr)) [ dst; dst; rhs ];
+      dst
+    end
+  in
+  if value then { x = dst; t } else { x = int ln 0; t = Void }
+
 (* 量が変数のシフト。hlang は定数の量しか書けないので、1 つずつずらすループにする *)
 and shift env ln o x t n =
   let h = tmp env and c = tmp env in
@@ -454,6 +569,7 @@ and rv8 env (e : expr) : int A.expr =
     let v = rv env e in
     match v.x.x with
     | A.Int n -> int ln (n land 0xff)
+    | _ when is_long v.t -> mk ln (A.Mem (A.U8, v.x))
     | _ -> if hl ln (decay v.t) = A.U8 then v.x else mk ln (A.Cast (A.U8, v.x))
   in
   let ints () = match e.e with Bin (_, a, b) -> is_int (ty env a) && is_int (ty env b) | _ -> false in
@@ -481,6 +597,7 @@ and to_ty env (e : expr) t : int A.expr =
     let et = ty env e in
     if et = t then (rv env e).x else (conv ln { x = rv8 env e; t = u8t } t).x
   | Rec _ -> err ln "構造体の値は渡せない（ポインタで渡す）"
+  | Int (_, 4) -> to_long env ln (rv env e)
   | _ ->
     let v = rv env e in
     (conv ln { v with t = decay v.t } t).x
@@ -496,6 +613,14 @@ and cond env (e : expr) : int A.expr =
        let ta = ty env a and tb = ty env b in
        if is_ptr ta || is_ptr tb then
          mk ln (A.Bin (o, (conv ln (rv env a) u16t).x, (conv ln (rv env b) u16t).x))
+       else if is_long ta || is_long tb then begin
+         let t = usual ta tb in
+         let la = to_long env ln (rv env a) in
+         let lb = to_long env ln (rv env b) in
+         let h = tmp env in
+         emit env (A.Let (h, Some A.I16, mk ln (A.Call ((if t = long then "l_cmps" else "l_cmpu"), [ la; lb ]))));
+         mk ln (A.Bin (o, mk ln (A.Var h), int ln 0))
+       end
        else if fits8 env a && fits8 env b then mk ln (A.Bin (o, rv8 env a, rv8 env b))
        else if fitsi8 env a && fitsi8 env b then mk ln (A.Bin (o, to_ty env a i8t, to_ty env b i8t))
        else
@@ -514,20 +639,25 @@ and cond env (e : expr) : int A.expr =
       mk ln (A.Var h)
     end
   | Un ("!", a) -> mk ln (A.Un ("!", cond env a))
-  | Comma (a, b) -> effect env a; cond env b
+  | Comma (a, b) -> eff env a; cond env b
   | _ ->
     (match cval env e with
      | Some n -> mk ln (A.Tf (n <> 0))
      | None ->
        let t = ty env e in
-       if is_ptr t then mk ln (A.Bin ("!=", (conv ln (rv env e) u16t).x, int ln 0))
+       if is_long t then begin
+         let v = rv env e in
+         mk ln (A.Bin ("!=", mk ln (A.Bin ("|", mk ln (A.Mem (A.U16, v.x)), mk ln (A.Mem (A.U16, add ln v.x 2)))), int ln 0))
+       end
+       else if is_ptr t then mk ln (A.Bin ("!=", (conv ln (rv env e) u16t).x, int ln 0))
        else if fits8 env e then mk ln (A.Bin ("!=", rv8 env e, int ln 0))
        else let v = rv env e in mk ln (A.Bin ("!=", v.x, int ln 0)))
 
 (* 代入。o は "=" か "+=" など。value なら、代入した後の値を返す *)
 and assign env ln o l r value : v =
   match o, l.e with
-  | "=", Un ("*", { e = Post (po, q); _ }) when not value && (is_int (elem ln (ty env q)) || is_ptr (elem ln (ty env q))) ->
+  | _, _ when is_long (ty env l) -> assign_long env ln o l r value
+  | "=", Un ("*", { e = Post (po, q); _ }) when not value && ((is_int (elem ln (ty env q)) && not (is_long (elem ln (ty env q)))) || is_ptr (elem ln (ty env q))) ->
     (* *p++ = v は、書いてから進める *)
     let t = elem ln (ty env q) in
     let x = to_ty env r t in
@@ -596,23 +726,77 @@ and call env ln f args =
     (* 呼び出しは、ほかの前置きの文と順番が入れ替わらないよう、一時変数へ受ける *)
     let h = tmp env in
     emit env (A.Let (h, Some (hl ln ret), x));
-    mk ln (A.Var h), ret
+    if is_long ret then begin
+      (* long を返す関数は、自分の置き場所の番地を返す。次の呼び出しで消えるので、すぐ写す *)
+      let d = ltmp env ln in
+      lcopy env ln d (mk ln (A.Var h));
+      d, ret
+    end else mk ln (A.Var h), ret
 
 (* 値を使わない式（文としての式） *)
-and effect env (e : expr) =
+and eff env (e : expr) =
   let ln = e.ln in
   match e.e with
   | Asg (o, l, r) -> ignore (assign env ln o l r false)
   | Pre (o, l) | Post (o, l) -> ignore (assign env ln (if o = "++" then "+=" else "-=") l { e = Num (1, false); ln } false)
+  | Call ({ e = Id "printf"; _ }, fmt :: args) when not (Hashtbl.mem env.funs "printf") -> printf env ln fmt args
+  | Call _ when is_long (ty env e) -> ignore (rv env e)
   | Call (f, args) -> let x, _ = call_stmt env ln f args in emit env (A.Do x)
-  | Comma (a, b) -> effect env a; effect env b
+  | Comma (a, b) -> eff env a; eff env b
   | Cond (c, a, b) ->
     let c = cond env c in
-    let pa, () = collect env (fun () -> effect env a) in
-    let pb, () = collect env (fun () -> effect env b) in
+    let pa, () = collect env (fun () -> eff env a) in
+    let pb, () = collect env (fun () -> eff env b) in
     emit env (A.If (c, pa, pb))
-  | Cast (_, a) -> effect env a
+  | Cast (_, a) -> eff env a
   | _ -> if effects e then ignore (rv env e)
+
+(* printf("書式", ...): 書式がリテラルなら、文字と数を出す関数（lib/stdio.hl）の呼び出しの並びにする。
+   使えるのは %d %u %x %c %s %%、long の %ld %lu %lx。% の後に 0 と幅（%02d、%5d）を付けられる。 *)
+and printf env ln fmt args =
+  if not (Hashtbl.mem env.hfuns "printstr") then err ln "printf を使うには #include <stdio.h> が要る";
+  let s = match fmt.e with Str s -> s | _ -> err ln "printf の書式は文字列リテラルだけ" in
+  let call g xs = emit env (A.Do (mk ln (A.Call (g, xs)))) in
+  let n = String.length s in
+  let lit = Buffer.create 16 and args = ref args in
+  let flush () =
+    if Buffer.length lit > 0 then (call "printstr" [ mk ln (A.Addr (str env ln (Buffer.contents lit))) ]; Buffer.clear lit)
+  in
+  let next () = match !args with a :: r -> args := r; a | [] -> err ln "printf の引数が足りない" in
+  let i = ref 0 in
+  while !i < n do
+    let c = s.[!i] in
+    incr i;
+    if c <> '%' then Buffer.add_char lit c
+    else begin
+      let z = !i < n && s.[!i] = '0' in
+      if z then incr i;
+      let w = ref 0 in
+      while !i < n && s.[!i] >= '0' && s.[!i] <= '9' do w := !w * 10 + Char.code s.[!i] - 48; incr i done;
+      if !i >= n then err ln "printf の書式が途中で終わっている";
+      let lg = s.[!i] = 'l' in                 (* %ld %lu %lx: long *)
+      if lg then (incr i; if !i >= n then err ln "printf の書式が途中で終わっている"; env.long_used <- true);
+      let k = s.[!i] in
+      incr i;
+      let wz = [ int ln !w; int ln (if z then 1 else 0) ] in
+      if k = '%' then Buffer.add_char lit '%'
+      else begin
+        flush ();
+        match k with
+        | 'd' | 'i' when lg -> call "print_ldec" (to_ty env (next ()) long :: int ln 1 :: wz)
+        | 'u' when lg -> call "print_ldec" (to_ty env (next ()) ulong :: int ln 0 :: wz)
+        | 'x' when lg -> call "print_lhex" (to_ty env (next ()) ulong :: wz)
+        | 'd' | 'i' -> call "print_int" (to_ty env (next ()) i16t :: wz)
+        | 'u' -> call "print_dec" ([ to_ty env (next ()) u16t; int ln 0 ] @ wz)
+        | 'x' -> call "print_hex" (to_ty env (next ()) u16t :: wz)
+        | 'c' -> call "putchar" [ to_ty env (next ()) u8t ]
+        | 's' -> call "printstr" [ to_ty env (next ()) u16t ]
+        | k -> err ln "printf の %%%c は未対応" k
+      end
+    end
+  done;
+  flush ();
+  if !args <> [] then err ln "printf の引数が多すぎる"
 
 and call_stmt env ln f args =
   (* 戻り値を使わない呼び出し: 一時変数に受けずに、そのまま Do にする *)
@@ -742,7 +926,7 @@ let rec stmt env (s : stmt) : int A.stmt list =
   let pre f = let p, r = collect env f in p @ r in
   match s.s with
   | Empty -> []
-  | Expr e -> pre (fun () -> effect env e; [])
+  | Expr e -> pre (fun () -> eff env e; [])
   | Decl ds -> List.concat_map (local env) ds
   | Block ss -> block env ss
   | If (c, a, b) ->
@@ -773,7 +957,7 @@ let rec stmt env (s : stmt) : int A.stmt list =
      | [] -> err ln "continue がループの外にある")
   | Return None -> [ A.Return None ]
   | Return (Some e) ->
-    if env.ret = Void then pre (fun () -> effect env e; [ A.Return None ])
+    if env.ret = Void then pre (fun () -> eff env e; [ A.Return None ])
     else pre (fun () -> let x = to_ty env e env.ret in [ A.Return (Some x) ])
   | AsmS ts ->
     (* 関数の途中のアセンブラ: 引数のない関数に切り出して呼ぶ。全部のレジスタを壊すとみなされ、
@@ -833,7 +1017,7 @@ and for_ env ln init c step b =
       p @ [ A.For (h, lo, int ln n, body) ]
     | None ->
       let first = match init with Some s -> stmt env s | None -> [] in
-      let st = match step with Some e -> let p, () = collect env (fun () -> effect env e) in p | None -> [] in
+      let st = match step with Some e -> let p, () = collect env (fun () -> eff env e) in p | None -> [] in
       let p, c = match c with Some c -> collect env (fun () -> cond env c) | None -> [], mk ln (A.Tf true) in
       let body = loop env st b in
       if p = [] then first @ [ A.While (c, body @ st) ]
@@ -903,7 +1087,7 @@ and local env (d : decl) =
   let t = complete env ln d.ty d.init in
   match d.st, t with
   | (Typedef | Extern), _ | _, Fn _ -> []
-  | _ when d.st = Static || not (is_int t || is_ptr t) || Hashtbl.mem env.taken d.name ->
+  | _ when d.st = Static || not (is_int t || is_ptr t) || is_long t || Hashtbl.mem env.taken d.name ->
     (* 固定の番地に置く。static なら初期化は起動時に 1 回、そうでなければ宣言の所で *)
     let l = fresh env (env.fname ^ "." ^ d.name) in
     env.tops <- A.Array (l, A.U8, int ln (size ln t), ln) :: env.tops;
@@ -911,6 +1095,9 @@ and local env (d : decl) =
     let a = mk ln (A.Addr l) in
     (match d.init with
      | None -> []
+     | Some (I e) when is_long t && d.st <> Static && cval env e = None ->
+       let p, x = collect env (fun () -> to_ty env e t) in
+       p @ (let q, () = collect env (fun () -> lcopy env ln a x) in q)
      | Some i ->
        let p, its = collect env (fun () -> items env ln t i) in
        let code = p @ init_at env ln l a its in
@@ -1032,7 +1219,7 @@ let fall_through (tops : (int * top) list) =
 
 let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : int A.top list =
   let env = {
-    globals = Hashtbl.create 64; funs = Hashtbl.create 64; hfuns = Hashtbl.create 64; enums = Hashtbl.create 64;
+    globals = Hashtbl.create 64; funs = Hashtbl.create 64; hfuns = Hashtbl.create 64; long_used = false; enums = Hashtbl.create 64;
     taken = Hashtbl.create 16; strs = Hashtbl.create 16; tops = []; inits = []; scope = []; used = []; pre = [];
     fname = ""; ret = Void; n = 0; conts = []; brk = []; tu = 0; ren = Hashtbl.create 8;
   } in
@@ -1062,9 +1249,9 @@ let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : 
             v + 1) 0 cs)
       | TImport (f, ln) ->
         imports := A.Import (f, ln) :: !imports;
-        List.iter (fun (n, s) -> Hashtbl.replace env.hfuns n s) (hl_sigs f)
+        List.iter (fun (n, s) -> if not (Hashtbl.mem env.funs n) then Hashtbl.replace env.hfuns n s) (hl_sigs f)
       | TFun f ->
-        if Hashtbl.mem env.hfuns f.name then err f.fln "hlang の側（#include した .hl か組み込み）にも %s がある" f.name;
+        Hashtbl.remove env.hfuns f.name;                   (* 同じ名前が .hl にあれば C が勝つ（.hl の方は hlcc が名前を変える） *)
         Hashtbl.replace env.funs f.name (f.ret, List.map snd f.ps)
       | TDecl { name; ty = Fn (r, ps); st; _ } when st <> Typedef -> Hashtbl.replace env.funs name (r, ps)
       | TDecl _ -> ())
@@ -1085,8 +1272,9 @@ let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : 
       env.tu <- k;
       let ln = d.dln in
       let t = complete env ln d.ty d.init in
-      let scalar = (is_int t || (match t with Ptr _ -> true | _ -> false)) && not (Hashtbl.mem env.taken d.name) in
+      let scalar = (is_int t || (match t with Ptr _ -> true | _ -> false)) && not (is_long t) && not (Hashtbl.mem env.taken d.name) in
       match d.const, d.init with
+      | true, Some (I e) when is_long t && cval env e <> None -> Hashtbl.replace env.globals d.name (K (Option.get (cval env e), t))
       | true, Some init when scalar ->
         (match init with
          | I e when cval env e <> None -> Hashtbl.replace env.globals d.name (K (Option.get (cval env e), t))
@@ -1159,12 +1347,14 @@ let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : 
                    if x = "" then err f.fln "%s: 名前のない引数" f.name;
                    (match t with Rec _ -> err f.fln "構造体の値は引数にできない（ポインタで渡す）" | _ -> ());
                    let h = fresh env x in
-                   if Hashtbl.mem env.taken x then begin
-                     (* 番地を取られる引数は、入口でメモリへ写す *)
+                   if Hashtbl.mem env.taken x || is_long t then begin
+                     (* 番地を取られる引数は、入口でメモリへ写す。long は番地で渡されるので、4 バイトを写す *)
                      let l = fresh env (f.name ^ "." ^ x) in
                      env.tops <- A.Array (l, A.U8, int f.fln (size f.fln t), f.fln) :: env.tops;
                      env.scope <- (x, M (l, t)) :: env.scope;
-                     (h, hl f.fln t), [ A.Set (mk f.fln (A.Mem (hl f.fln t, mk f.fln (A.Addr l))), mk f.fln (A.Var h)) ]
+                     if is_long t then
+                       (h, hl f.fln t), [ A.Do (mk f.fln (A.Call ("copy", [ mk f.fln (A.Addr l); mk f.fln (A.Var h); int f.fln 4 ]))) ]
+                     else (h, hl f.fln t), [ A.Set (mk f.fln (A.Mem (hl f.fln t, mk f.fln (A.Addr l))), mk f.fln (A.Var h)) ]
                    end else begin
                      env.scope <- (x, V (h, t)) :: env.scope;
                      (h, hl f.fln t), []
@@ -1184,7 +1374,8 @@ let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : 
                 clobbers = None; task = false; pool = 0; self = "" }, fln))
       fns
   in
-  List.rev !imports @ List.rev env.tops @ fns
+  let long_import = if env.long_used then [ A.Import ("long.hl", 0) ] else [] in
+  long_import @ List.rev !imports @ List.rev env.tops @ fns
 
 (* ---- 割り込みと main の両方から呼ぶ関数を、割り込み用に複製する ----
    hlang は局所変数を固定の番地に置くので、同じ関数を割り込みからも main からも呼ぶと、変数が壊れる（8 章）。

@@ -2,9 +2,11 @@
      hlcc main.c App.c ...       main.rom を作る（ファイルはまとめて 1 つのプログラムになる）
      --asm  --list  --syms  --run   hlc と同じ
      -Ipath   #include "..." を探す所を足す
+     -DNAME, -DNAME=値   #define と同じ（値を省くと 1）
      -O0      最適化しない
      -sms     セガ・マスターシステムの ROM（.sms）
      -r800    掛け算に R800 の命令（mulub、muluw）を使う。Z80 では動かない
+     -com     MSX-DOS の .COM（0x100 から）。stdio.h の printf などが使える
      -megarom メガロム（ASCII8）。プログラムは 24KB、必要なら 32KB。残りは -bank のデータバンク
      -bank f  メガロムのデータのバンク（8KB ごと）として、ファイル f を ROM の後ろに足す。初めのものが 3 番
    #include "msx.hl" のように .hl を取り込むと、hlang のライブラリの関数を C から呼べる。 *)
@@ -18,14 +20,21 @@ let () =
     | "-O0" :: r -> opt := false; args r
     | "-sms" :: r -> target := sms; args r
     | "-r800" :: r -> Alloc.r800 := true; Z80.r800 := true; args r
+    | "-com" :: r -> target := com; args r
     | "-megarom" :: r -> target := msx8; args r
     | "-bank" :: f :: r -> banks := !banks @ [ f ]; args r
+    | a :: r when String.starts_with ~prefix:"-D" a ->
+      let d = String.sub a 2 (String.length a - 2) in
+      (match String.index_opt d '=' with
+       | Some i -> Cpp.defs := !Cpp.defs @ [ String.sub d 0 i, String.sub d (i + 1) (String.length d - i - 1) ]
+       | None -> Cpp.defs := !Cpp.defs @ [ d, "1" ]);
+      args r
     | a :: r when String.starts_with ~prefix:"-I" a -> incs := !incs @ [ String.sub a 2 (String.length a - 2) ]; args r
     | a :: r when String.starts_with ~prefix:"--" a -> mode := String.sub a 2 (String.length a - 2); args r
     | a :: r -> files := !files @ [ a ]; args r
   in
   args (List.tl (Array.to_list Sys.argv));
-  if !files = [] then (prerr_endline "使い方: hlcc file.c ... [-Ipath] [-O0] [-sms] [-r800] [-megarom [-bank f ...]] [--asm|--list|--syms|--run]"; exit 2);
+  if !files = [] then (prerr_endline "使い方: hlcc file.c ... [-Ipath] [-DNAME[=値]] [-O0] [-sms] [-com] [-r800] [-megarom [-bank f ...]] [--asm|--list|--syms|--run]"; exit 2);
   let slurp f =
     let ic = open_in_bin f in
     let s = really_input_string ic (in_channel_length ic) in
@@ -36,7 +45,7 @@ let () =
   (* .hl は hlc と同じく、最初のファイルの隣、その隣の lib/、環境変数 HLANG_LIB の順に探す *)
   let dir = Filename.dirname (List.hd !files) in
   let hl_read f =
-    let dirs = [ dir; Filename.concat dir "lib"; Filename.concat (Filename.concat dir Filename.parent_dir_name) "lib" ]
+    let dirs = [ dir; Filename.concat dir "lib"; Filename.concat (Filename.concat dir Filename.parent_dir_name) "lib"; Filename.concat (Filename.concat dir (Filename.concat Filename.parent_dir_name Filename.parent_dir_name)) "lib" ]
                @ !incs @ Option.to_list (Sys.getenv_opt "HLANG_LIB") in
     match List.find_opt Sys.file_exists (List.map (fun d -> Filename.concat d f) dirs) with
     | Some p -> slurp p
@@ -56,7 +65,7 @@ let () =
        let s = run r ~ext:(fun name args -> (match name, args with "chput", [ c ] -> print_char (Char.chr c) | _ -> ()); 0) in
        Printf.printf "\n[%d T ステート, %d バイト]\n" s.t (String.length r.bin)
      | "rom" ->
-       let out = Filename.remove_extension (List.hd !files) ^ (if !target == sms then ".sms" else ".rom") in
+       let out = Filename.remove_extension (List.hd !files) ^ (if !target == sms then ".sms" else if !target == com then ".com" else ".rom") in
        let img = try rom r with Ast.Error (_, m) -> prerr_endline m; exit 1 in
        (* メガロムは、データのバンクを 8KB ごとに足し、全体を 2 のべき乗の大きさにする *)
        let img =

@@ -234,6 +234,8 @@ C:\hlang\hlc.exe main.hl
 | --- | --- |
 | `hlcc main.c a.c b.c` | ファイルをまとめて 1 つのプログラムにし、最初のファイルの名前で ROM を作る（main.c なら main.rom） |
 | `hlcc ... -Ipath` | `#include "..."` を探す場所を足す |
+| `hlcc ... -DNAME`、`-DNAME=値` | `#define` と同じ（値を省くと 1）。`#ifdef` の切り替えに使う |
+| `hlcc ... -com` | MSX-DOS の `.COM`（0x100 から）を作る。`#include <stdio.h>` の `printf`、`puts`、`putchar` が使える |
 | `-sms`、`-O0`、`-r800`、`--run`、`--asm`、`--list`、`--syms` | `hlc` と同じ |
 | `hlcc ... -megarom -bank a.bin -bank b.bin` | メガロム（ASCII8）を作る。プログラムは 0x4000〜0x9fff（24KB）、`-bank` のファイルは 8KB ごとのバンク（3 番から）として後ろに足す。openMSX では `-romtype ASCII8` を付ける |
 
@@ -251,7 +253,7 @@ ROM は実機やエミュレータでそのまま動きます。MSX の ROM は 
 
 ### ソースからビルドする
 
-OCaml 5 以上と dune が要ります。
+OCaml 5.2 以上と dune が要ります（CI は 5.2 で確かめています。5.3 で予約語になった `effect` を変数名に使わないようにしてあります）。
 
 ```
 dune build
