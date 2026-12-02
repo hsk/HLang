@@ -565,6 +565,7 @@ type target = {
   ram : int;                     (* 変数を置く番地 *)
   head : line list;              (* 先頭に置くもの（ROM ヘッダなど） *)
   exit : line list;              (* main から戻ったあとの処理 *)
+  calslt : bool;                 (* extern の BIOS 呼び出しを CALSLT 経由にする（.COM はページ 0 が RAM） *)
 }
 
 (* 項が名前で指しているもの: 呼ぶ関数と、番地を使う関数・タスク *)
@@ -581,6 +582,40 @@ let rec uses t =
   | Ir.Jump (_, args) -> syms args
   | Ir.Switch (a, _, _) -> syms [ a ]
   | Ir.Ret r -> syms (List.map fst (Option.to_list r))
+
+(* .COM ではページ 0 が RAM なので、BIOS の番地を直接呼ぶとゼロページのデータを実行してしまう。
+   extern の番地（0x8000 未満。ただし RAM 側を直接呼ぶ 0 番地＝DOS 復帰、0x0005＝BDOS、
+   0x001c＝CALSLT、0x0030＝CALLF は除く）への call / jp を、CALSLT（0x001c）経由の
+   スタブへの呼び出しに替える。スタブは CALSLT が使う IX と IY を退避する。
+   レジスタの受け渡しは CALSLT の約束どおり、呼ばれたルーチンのまま返る。 *)
+let calslt_wrap exts code =
+  let direct = [ 0x0000; 0x0005; 0x001c; 0x0030 ] in
+  let stub_of = Hashtbl.create 8 in
+  List.iter
+    (fun (name, (_, _, addr, _)) ->
+      if addr >= 0 && addr < 0x8000 && not (List.mem addr direct) && not (Hashtbl.mem stub_of addr) then
+        Hashtbl.replace stub_of addr (name ^ ".calslt"))
+    exts;
+  let used = Hashtbl.create 8 in
+  let rw = function
+    | Ins ((("call" | "jp") as op), [ I (Num n) ]) when Hashtbl.mem stub_of n ->
+      Hashtbl.replace used n (); Ins (op, [ I (Sym (Hashtbl.find stub_of n)) ])
+    | l -> l
+  in
+  let code = List.map rw code in
+  let stub addr label =
+    [ Label label;
+      Ins ("push", [ R "ix" ]); Ins ("push", [ R "iy" ]);
+      Ins ("ld", [ R "ix"; I (Num addr) ]);
+      Ins ("ld", [ R "iy"; M (I (Num 0xfcc0)) ]);   (* EXPTBL の 1 バイト前を読むと、主 ROM のスロット番号が IY の上位バイトに入る *)
+      Ins ("call", [ I (Num 0x001c) ]);
+      Ins ("pop", [ R "iy" ]); Ins ("pop", [ R "ix" ]);
+      Ins ("ret", []) ]
+  in
+  let stubs =
+    Hashtbl.fold (fun addr label acc -> if Hashtbl.mem used addr then stub addr label @ acc else acc) stub_of []
+  in
+  code @ stubs
 
 let program1 ?hint ~opt (tg : target) (p : Check.prog) (fns : Ir.fn list) : line list =
   let divmod = divmod () in
@@ -768,10 +803,13 @@ let program1 ?hint ~opt (tg : target) (p : Check.prog) (fns : Ir.fn list) : line
         @ if Ast.wide t then [ Db (List.map (fun v -> Num (v lsr 8)) vs) ] else [])
       p.luts
   in
-  tg.head
-  @ [ Label "start" ] @ clear @ init
-  @ [ Ins ("call", [ I (Sym "main") ]) ] @ tg.exit
-  @ !code @ strs @ datas @ !tables @ luts @ List.rev equs
+  let body =
+    tg.head
+    @ [ Label "start" ] @ clear @ init
+    @ [ Ins ("call", [ I (Sym "main") ]) ] @ tg.exit
+    @ !code @ strs @ datas @ !tables @ luts @ List.rev equs
+  in
+  if tg.calslt then calslt_wrap p.exts body else body
 
 (* 呼び出し規約は、呼ばれる側から順に、その関数のコードだけを見て決まる。呼ぶ側で値を移す手間（HL から IX へ
    push / pop、など）は入らない。そこで、1 回目に出したコードから、呼ぶ所ごとに各引数の値がどこにあったかを

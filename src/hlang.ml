@@ -30,12 +30,13 @@ let msx : Alloc.target = {
   ram = 0xe000;
   head = Asm.[ Db [ Num 0x41; Num 0x42 ]; Dw [ Sym "start" ]; Ds 12 ];
   exit = Asm.[ Ins ("di", []); Ins ("halt", []) ];
+  calslt = false;
 }
 
 (* MSX-DOS の .COM: 0x100 から。ヘッダはなく、main から戻ったら 0 番地（DOS に戻る）へ飛ぶ。
    スタックは DOS が決めてくれている。変数は 0xc000 から（プログラムは 0xc000 に届くまで）。 *)
 let com : Alloc.target =
-  { org = 0x100; ram = 0xc000; head = []; exit = Asm.[ Ins ("jp", [ I (Num 0) ]) ] }
+  { org = 0x100; ram = 0xc000; head = []; exit = Asm.[ Ins ("jp", [ I (Num 0) ]) ]; calslt = true }
 
 (* 16KB に入らないときは 32KB（0x4000〜0xbfff）にする。BIOS が開くのは 0x4000〜0x7fff（ページ 1）だけなので、
    ヘッダのすぐ後ろに、自分のスロットをページ 2 にも出すコードを置く。
@@ -91,7 +92,7 @@ let sms : Alloc.target =
     @ [ ins "ei" []; ins "ret" [] ]
   in
   let size l = String.length (fst (assemble ~org:0 (Label "start" :: l))) in
-  { org = 0; ram = 0xc000; exit = msx.exit;
+  { org = 0; ram = 0xc000; exit = msx.exit; calslt = false;
     head = boot @ [ Ds (0x38 - size boot) ] @ irq @ [ Ds (0x66 - 0x38 - size irq); ins "retn" [] ] }
 
 type result = {
@@ -110,6 +111,13 @@ let run ?limit ?io r ~ext =
   let inside a = a >= r.org && a < r.org + String.length r.bin in
   let traps = List.filter (fun (a, _) -> not (inside a)) (Run.traps r.prog.exts ext) in
   let traps = if r.org = 0x100 then (0, fun (s : Z80.t) -> s.halt <- true) :: traps else traps in
+  (* CALSLT（0x001c）: エミュレータにはスロットがないので、IX の番地の extern のわなへ回す。
+     レジスタの受け渡しは実機の CALSLT と同じ約束（呼ばれた関数のまま返る）。
+     extern として 0x001c 自体が宣言されているときは、そちらを優先する *)
+  let traps =
+    if List.mem_assoc 0x001c traps then traps
+    else traps @ [ 0x001c, (fun s -> match List.assoc_opt (Z80.rp s 8) traps with Some h -> h s | None -> ()) ]
+  in
   Run.exec ?limit ?io ~org:r.org ~start:(List.assoc "start" r.syms) r.bin traps
 
 (* import をたどって、1 つの構文木にする。read はファイル名から中身を返す。同じファイルは 1 回だけ読む。
