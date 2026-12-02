@@ -1,5 +1,7 @@
 # v で始まるタグ（例: v0.1.0）を push すると、3 つの OS で hlc と hlcc をビルドして、
 # GitHub のリリースに zip / tar.gz を付けて公開する。
+# OS ごとに独立していて、各ジョブが自分の分をリリースに足す（macOS の runner が取れなくても、ほかの OS は公開される。
+# 失敗した OS は、そのジョブだけ再実行すれば足される）。
 #   git tag v0.1.0 && git push origin v0.1.0
 name: release
 on:
@@ -40,23 +42,13 @@ jobs:
       - name: tar.gz（macOS・Linux）
         if: matrix.name != 'windows'
         run: tar -C dist -czf hlang-${{ github.ref_name }}-${{ matrix.name }}.tar.gz hlang
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pkg-${{ matrix.name }}
-          path: hlang-*
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: pkg-*
-          merge-multiple: true
-      - name: リリースを作る
+      - name: リリースに足す
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" hlang-* --repo "$GITHUB_REPOSITORY" \
-            --title "hlang $TAG" --generate-notes \
-            --notes "hlc（hlang のコンパイラ）と hlcc（C のサブセットを同じバックエンドでコンパイルする）の実行ファイルです。展開したフォルダのまま使います（hlc、hlcc と lib/ を並べておく）。Windows は PowerShell で .\\hlc.exe examples\\game.hl 、.\\hlcc.exe examples\\hello.c --run 。macOS・Linux は ./hlc examples/game.hl 、./hlcc examples/hello.c --run 。"
+          # 先に終わった OS のジョブがリリースを作る。同時に作ろうとして負けても、足すだけなので構わない
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "hlang $TAG" --generate-notes \
+            --notes "hlc（hlang のコンパイラ）と hlcc（C のサブセットを同じバックエンドでコンパイルする）の実行ファイルです。展開したフォルダのまま使います（hlc、hlcc と lib/ を並べておく）。Windows は PowerShell で .\\hlc.exe examples\\game.hl 、.\\hlcc.exe examples\\hello.c --run 。macOS・Linux は ./hlc examples/game.hl 、./hlcc examples/hello.c --run 。" || true
+          gh release upload "$TAG" hlang-* --repo "$GITHUB_REPOSITORY" --clobber
