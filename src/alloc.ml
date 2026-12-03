@@ -587,7 +587,8 @@ let rec uses t =
    extern の番地（0x8000 未満。ただし RAM 側を直接呼ぶ 0 番地＝DOS 復帰、0x0005＝BDOS、
    0x001c＝CALSLT、0x0030＝CALLF は除く）への call / jp を、CALSLT（0x001c）経由の
    スタブへの呼び出しに替える。スタブは CALSLT が使う IX と IY を退避する。
-   レジスタの受け渡しは CALSLT の約束どおり、呼ばれたルーチンのまま返る。 *)
+   レジスタの受け渡しは CALSLT の約束どおり、呼ばれたルーチンのまま返る。
+   スロットを切り替える呼び出しは割り込みの状態が当てにならない（禁止のまま戻る）ので、di してから呼び、戻ったら ei する。 *)
 let calslt_wrap exts code =
   let direct = [ 0x0000; 0x0005; 0x001c; 0x0030 ] in
   let stub_of = Hashtbl.create 8 in
@@ -608,7 +609,9 @@ let calslt_wrap exts code =
       Ins ("push", [ R "ix" ]); Ins ("push", [ R "iy" ]);
       Ins ("ld", [ R "ix"; I (Num addr) ]);
       Ins ("ld", [ R "iy"; M (I (Num 0xfcc0)) ]);   (* EXPTBL の 1 バイト前を読むと、主 ROM のスロット番号が IY の上位バイトに入る *)
+      Ins ("di", []);
       Ins ("call", [ I (Num 0x001c) ]);
+      Ins ("ei", []);
       Ins ("pop", [ R "iy" ]); Ins ("pop", [ R "ix" ]);
       Ins ("ret", []) ]
   in
