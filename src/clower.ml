@@ -1085,9 +1085,11 @@ and switch env ln e b =
 and local env (d : decl) =
   let ln = d.dln in
   let t = complete env ln d.ty d.init in
+  (* 配列は式の中ではポインタに化けるが、実体の置き場所が要るのでスカラーではない（大域変数の方と同じ扱い） *)
+  let scalar = is_int t || (match t with Ptr _ -> true | _ -> false) in
   match d.st, t with
   | (Typedef | Extern), _ | _, Fn _ -> []
-  | _ when d.st = Static || not (is_int t || is_ptr t) || is_long t || Hashtbl.mem env.taken d.name ->
+  | _ when d.st = Static || not scalar || is_long t || Hashtbl.mem env.taken d.name ->
     (* 固定の番地に置く。static なら初期化は起動時に 1 回、そうでなければ宣言の所で *)
     let l = fresh env (env.fname ^ "." ^ d.name) in
     env.tops <- A.Array (l, A.U8, int ln (size ln t), ln) :: env.tops;
