@@ -1,4 +1,4 @@
-// C の stdio.h の一部。#include <stdio.h> で使う。文字は BIOS の CHPUT で画面に出す（ROM でも MS-DOS でも動く）。
+// C の stdio.h の一部。#include <stdio.h> で使う。文字は BIOS の CHPUT で画面に出す（ROM でも MSX-DOS でも動く。.COM ではコンパイラが CALSLT 経由に替える）。
 // printf は hlcc が書式の文字列（リテラルだけ）を見て、ここの関数の呼び出しに直す。可変長引数は要らない。
 import "msx.hl"
 
