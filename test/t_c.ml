@@ -42,7 +42,7 @@ let () =
         let b, ext = collector () in
         let w = { Interp.mem = Bytes.make 0x10000 '\000'; ext; inp = (fun _ -> 0); out = (fun _ _ -> ()); fuel = 2_000_000 } in
         (* アセンブラの関数があると、参照インタプリタでは動かせない *)
-        if r0.prog.asms = [] then
+        if List.length r0.prog.asms = List.length r0.prog.indirects then
           (match Interp.run r0.prog w with () -> check "インタプリタ" (Buffer.contents b) | exception Interp.Out_of_fuel -> check "インタプリタ" "（長すぎる）");
         List.iter
           (fun (what, r) ->

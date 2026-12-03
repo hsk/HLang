@@ -2,7 +2,9 @@
    - 整数の格上げは C のとおり（u8 どうしの足し算も int で計算する）。ただし結果の下位 8 ビットしか使わない
      所（u8 への代入、(u8) のキャスト、0〜255 に収まると分かる値の比較）では、初めから 8 ビットで計算する式を出す。
    - 構造体と配列は、バイトの位置を自分で計算して mem[番地 + 位置] にする。
-   - 番地を取られる変数、局所の配列と構造体は、固定の番地に置く（hlang には再帰がないので、それで正しい）。 *)
+   - 番地を取られる変数、局所の配列と構造体は、固定の番地に置く（hlang には再帰がないので、それで正しい）。
+     goto のある関数では、局所変数と引数を全部そうする（飛び先へ値を持ち回らなくて済む）。
+   - 関数ポインタ経由の呼び出しは、引数と戻り値を大域変数で渡す入口「関数.fp」を作り、中継（jp (hl)）で飛ぶ。 *)
 
 open Cparse
 module A = Ast
@@ -35,6 +37,9 @@ type env = {
   mutable tu : int;                               (* いま見ている .c ファイルの番号 *)
   ren : (int * string, string) Hashtbl.t;         (* (ファイル, static の名前) -> 付け直した名前 *)
   mutable long_used : bool;                       (* long を使った（lib/long.hl を取り込む） *)
+  mutable mem : bool;                             (* goto のある関数: 局所変数は全部メモリに置く *)
+  fprefs : (string, cty * cty list) Hashtbl.t;    (* 関数ポインタにした関数 -> 型 *)
+  fpcalls : (string, cty * cty list) Hashtbl.t;   (* ポインタ経由で呼んだ形 -> 型 *)
 }
 
 let mk ln x : int A.expr = { A.x; a = ln }
@@ -92,7 +97,7 @@ let of_hl = function
   | A.Ptr _ -> Ptr Void
   | A.Unit -> Void
 
-let decay = function Arr (t, _) -> Ptr t | Fn _ -> Ptr Void | t -> t
+let decay = function Arr (t, _) -> Ptr t | Fn _ as t -> Ptr t | t -> t
 let is_int = function Int _ -> true | _ -> false
 let is_ptr = function Ptr _ | Arr _ | Fn _ -> true | _ -> false
 let long = Int (true, 4) and ulong = Int (false, 4)
@@ -110,6 +115,22 @@ let elem ln = function
   | t -> ignore t; err ln "ポインタでも配列でもない"
 
 let lit_ty n u = if n > 0xffff then (if n > 0x7fffffff then ulong else long) else if u || n > 0x7fff then u16t else i16t
+
+(* ---- 関数ポインタ ----
+   関数の名前を値にすると「名前.fp」（入口）の番地になる。整数や void* に変えると、関数そのものの番地に戻る
+   （割り込みのフックに登録する書き方は、これまでどおり）。ポインタ経由で呼ぶ形が 1 つもない型の入口は、
+   最後に関数そのものへ置き換える。引数と戻り値の形は、バイト数だけで区別する。 *)
+
+let fpkey ln r ps =
+  let w = function
+    | Int (_, 4) -> err ln "long を渡す・返す関数のポインタ経由の呼び出しは未対応"
+    | Rec _ -> err ln "構造体の値は渡せない（ポインタで渡す）"
+    | t -> string_of_int (size ln t)
+  in
+  (if r = Void then "v" else w r) ^ "_" ^ String.concat "" (List.map w ps)
+
+let is_entry g = String.ends_with ~suffix:".fp" g
+let entry_of g = Filename.chop_suffix g ".fp"
 
 (* ---- 名前 ---- *)
 
@@ -205,7 +226,7 @@ and ty_lv env (e : expr) =
      | None ->
        match Hashtbl.find_opt env.funs (rn env x), Hashtbl.find_opt env.hfuns x with
        | Some (r, ps), _ -> Fn (r, ps)
-       | None, Some _ -> Fn (Void, [])
+       | None, Some (ps, r) -> Fn (of_hl r, List.map of_hl ps)
        | None, None -> err e.ln "知らない名前: %s" x)
   | Un ("*", p) -> elem e.ln (ty env p)
   | Index (a, _) -> elem e.ln (ty env a)
@@ -231,16 +252,31 @@ and ty env (e : expr) =
   | Un ("&", a) -> Ptr (ty_lv env a)
   | Un (_, a) -> promote (ty env a)
   | Pre (_, a) | Post (_, a) | Asg (_, a, _) -> ty_lv env a
-  | Call ({ e = Id f; _ }, _) ->
-    (match Hashtbl.find_opt env.funs (rn env f), Hashtbl.find_opt env.hfuns f with
-     | Some (r, _), _ -> r
-     | None, Some (_, r) -> of_hl r
-     | None, None -> err e.ln "知らない関数: %s" f)
-  | Call _ -> err e.ln "関数ポインタでの呼び出しは未対応"
+  | Call (g, _) ->
+    (match direct env g with
+     | Some f ->
+       (match Hashtbl.find_opt env.funs (rn env f), Hashtbl.find_opt env.hfuns f with
+        | Some (r, _), _ -> r
+        | None, Some (_, r) -> of_hl r
+        | None, None -> err e.ln "知らない関数: %s" f)
+     | None -> fst (pointee env g))
   | Cast (t, _) -> t
   | SizeT _ | SizeE _ -> u16t
   | Cond (_, a, b) -> (match ty env a, ty env b with (Ptr _ as p), _ | _, (Ptr _ as p) -> p | x, y -> usual x y)
   | Comma (_, b) -> ty env b
+
+(* 呼び先が関数の名前そのものか（f、*f や &f と書いても同じ）。変数なら None *)
+and direct env (g : expr) =
+  match g.e with
+  | Id n when lookup env g.ln n = None -> Some n
+  | Un (("*" | "&"), h) -> direct env h
+  | _ -> None
+
+(* ポインタ経由で呼ぶ式の、戻りと引数の型 *)
+and pointee env (g : expr) =
+  match ty env g with
+  | Ptr (Fn (r, ps)) -> r, ps
+  | _ -> err g.ln "関数でもその番地でもないものは呼べない"
 
 (* 値が必ず 0〜255 に入るか（下位 8 ビットだけで計算・比較してよいか） *)
 let rec fits8 env (e : expr) =
@@ -328,6 +364,25 @@ let conv ln (v : v) t =
   | _ when (match v.t with Rec _ -> true | _ -> false) && is_ptr t -> { v with t }   (* SDCC は構造体をポインタへ変換すると番地にする *)
   | _ -> if hl ln (decay v.t) = hl ln t then { v with t } else { x = mk ln (A.Cast (hl ln t, v.x)); t }
 
+(* 関数ポインタでない型へ変えるときは、入口でなく関数そのものの番地にする *)
+let unfp t (x : int A.expr) =
+  match t, x.x with
+  | Ptr (Fn _), _ -> x
+  | _, A.Addr g when is_entry g -> { x with x = A.Addr (entry_of g) }
+  | _ -> x
+
+(* 関数の名前を値にする *)
+let fnref env ln name =
+  let g = rn env name in
+  let r, ps =
+    match Hashtbl.find_opt env.funs g, Hashtbl.find_opt env.hfuns name with
+    | Some s, _ -> s
+    | None, Some (ps, r) -> of_hl r, List.map of_hl ps
+    | None, None -> err ln "知らない名前: %s" name
+  in
+  Hashtbl.replace env.fprefs g (r, ps);
+  { x = mk ln (A.Addr (g ^ ".fp")); t = Ptr (Fn (r, ps)) }
+
 let rec lv env (e : expr) : lval =
   let ln = e.ln in
   match e.e with
@@ -367,7 +422,7 @@ and load ln = function
   | LV (h, t) -> { x = mk ln (A.Var h); t }
   | LM (a, (Arr (t, _))) -> { x = a; t = Ptr t }
   | LM (a, ((Rec _ | Int (_, 4)) as t)) -> { x = a; t }
-  | LM (a, (Fn _)) -> { x = a; t = Ptr Void }
+  | LM (a, (Fn _ as t)) -> { x = a; t = Ptr t }
   | LM (a, t) -> { x = mk ln (A.Mem (hl ln t, a)); t }
 
 and promote_v ln v = if is_int v.t then conv ln v (promote v.t) else v
@@ -385,9 +440,7 @@ and rv env (e : expr) : v =
   | Num (n, u) -> { x = int ln (n land 0xffff); t = lit_ty n u }
   | Chr c -> { x = int ln c; t = i16t }
   | Str s -> { x = mk ln (A.Addr (str env ln s)); t = Ptr u8t }
-  | Id x when lookup env ln x = None ->
-    if Hashtbl.mem env.funs (rn env x) || Hashtbl.mem env.hfuns x then { x = mk ln (A.Addr (rn env x)); t = Ptr Void }
-    else err ln "知らない名前: %s" x
+  | Id x when lookup env ln x = None -> fnref env ln x
   | Un ("*", { e = Post (o, q); _ }) when (is_int (elem ln (ty env q)) && not (is_long (elem ln (ty env q)))) || is_ptr (elem ln (ty env q)) ->
     (* *p++ は、読んでから進める（hlang の next(p) と同じ形。HL で歩ける） *)
     let p' = rv env q in
@@ -399,7 +452,7 @@ and rv env (e : expr) : v =
   | Id _ | Un ("*", _) | Index _ | Dot _ | Arrow _ -> load ln (lv env e)
   | Un ("&", a) ->
     (match a.e with
-     | Id f when lookup env ln f = None && (Hashtbl.mem env.funs (rn env f) || Hashtbl.mem env.hfuns f) -> { x = mk ln (A.Addr (rn env f)); t = Ptr Void }
+     | Id f when lookup env ln f = None && (Hashtbl.mem env.funs (rn env f) || Hashtbl.mem env.hfuns f) -> fnref env ln f
      | _ ->
        match lv env a with
        | LM (x, t) -> { x; t = Ptr t }
@@ -433,7 +486,9 @@ and rv env (e : expr) : v =
      | x, Void -> ignore x; err ln "値のない関数を式に使った"
      | x, t -> { x; t })
   | Cast (t, a) when is_long t -> { x = to_ty env a t; t }
-  | Cast (t, a) -> if is_int t && size ln t = 1 && is_int (ty env a) then { x = (conv ln { x = rv8 env a; t = u8t } t).x; t } else conv ln (rv env a) t
+  | Cast (t, a) ->
+    if is_int t && size ln t = 1 && is_int (ty env a) then { x = (conv ln { x = rv8 env a; t = u8t } t).x; t }
+    else let v = rv env a in conv ln { v with x = unfp t v.x } t
   | SizeT _ | SizeE _ -> assert false                    (* cval で済む *)
   | Cond (c, a, b) ->
     let t = ty env e in
@@ -600,7 +655,7 @@ and to_ty env (e : expr) t : int A.expr =
   | Int (_, 4) -> to_long env ln (rv env e)
   | _ ->
     let v = rv env e in
-    (conv ln { v with t = decay v.t } t).x
+    (conv ln { x = unfp t v.x; t = decay v.t } t).x
 
 (* 条件。hlang の bool の式を返す *)
 and cond env (e : expr) : int A.expr =
@@ -702,7 +757,32 @@ and assign env ln o l r value : v =
 
 (* 関数の呼び出し。戻り値は (hlang の式, C の戻りの型) *)
 and call env ln f args =
-  let name = match f.e with Id n -> n | _ -> err ln "関数ポインタでの呼び出しは未対応" in
+  match direct env f with
+  | Some name -> call_name env ln name args
+  | None -> call_ptr env ln f args
+
+(* ポインタ経由: 呼び先と引数を順に一時変数へ受けてから、大域変数に置いて中継を呼ぶ *)
+and call_ptr env ln f args =
+  let r, ps = pointee env f in
+  if List.length ps <> List.length args then err ln "この関数の引数は %d 個" (List.length ps);
+  let key = fpkey ln r ps in
+  Hashtbl.replace env.fpcalls key (r, ps);
+  let hold t x = let h = tmp env in emit env (A.Let (h, Some t, x)); mk ln (A.Var h) in
+  let word t = if size ln t = 1 then A.U8 else A.U16 in
+  let as_ t u x = if t = u then x else mk ln (A.Cast (u, x)) in
+  let target = hold A.U16 (unfp (Ptr (Fn (r, ps))) (rv env f).x) in
+  let xs = List.map2 (fun t a -> hold (hl ln t) (to_ty env a t)) ps args in
+  let glob s = mk ln (A.Var ("fp." ^ key ^ "." ^ s)) in
+  List.iteri (fun i (t, x) -> emit env (A.Set (glob ("a" ^ string_of_int i), as_ (hl ln t) (word t) x))) (List.combine ps xs);
+  emit env (A.Set (glob "ptr", target));
+  let go = mk ln (A.Call ("fp." ^ key ^ ".call", [])) in
+  if r = Void then go, Void
+  else begin
+    emit env (A.Do go);
+    hold (hl ln r) (as_ (word r) (hl ln r) (glob "ret")), r
+  end
+
+and call_name env ln name args =
   let ps, ret, casts =
     match Hashtbl.find_opt env.funs (rn env name), Hashtbl.find_opt env.hfuns name with
     | Some (r, ps), _ -> ps, r, List.map (fun _ -> None) ps
@@ -800,9 +880,8 @@ and printf env ln fmt args =
 
 and call_stmt env ln f args =
   (* 戻り値を使わない呼び出し: 一時変数に受けずに、そのまま Do にする *)
-  let name = match f.e with Id n -> n | _ -> err ln "関数ポインタでの呼び出しは未対応" in
-  match Hashtbl.find_opt env.funs (rn env name), Hashtbl.find_opt env.hfuns name with
-  | None, None -> err ln "知らない関数: %s" name
+  match direct env f with
+  | Some name when not (Hashtbl.mem env.funs (rn env name) || Hashtbl.mem env.hfuns name) -> err ln "知らない関数: %s" name
   | _ ->
     let saved = env.pre in
     env.pre <- [];
@@ -920,13 +999,16 @@ let rec touches x (s : stmt) =
   | While (c, b) | Do (b, c) | Switch (c, b) -> ex c || touches x b
   | For (i, c, st, b) -> (match i with Some i -> touches x i | None -> false) || ex_opt c || ex_opt st || touches x b
   | Return e -> ex_opt e
-  | Default | Break | Continue | AsmS _ | Empty -> false
+  | Label (_, b) -> touches x b
+  | Default | Break | Continue | Goto _ | AsmS _ | Empty -> false
 
 let rec stmt env (s : stmt) : int A.stmt list =
   let ln = s.sln in
   let pre f = let p, r = collect env f in p @ r in
   match s.s with
   | Empty -> []
+  | Goto l -> [ A.Goto l ]
+  | Label (l, b) -> A.Label l :: stmt env b
   | Expr e -> pre (fun () -> eff env e; [])
   | Decl ds -> List.concat_map (local env) ds
   | Block ss -> block env ss
@@ -979,6 +1061,9 @@ and asm_lines env name ts =
   in
   Casm.lines ~name ~sym ts
 
+(* メモリに置く局所変数か *)
+and in_mem env x = env.mem || Hashtbl.mem env.taken x
+
 and block env ss =
   let saved = env.scope in
   let r = List.concat_map (stmt env) ss in
@@ -1002,7 +1087,7 @@ and for_ env ln init c step b =
     | Some { s = Decl [ { name; ty = (Int (false, _) as t); init = Some (I lo); st = Auto; _ } ]; _ },
       Some { e = Bin ("<", { e = Id x; _ }, hi); _ },
       Some { e = (Post ("++", { e = Id y; _ }) | Pre ("++", { e = Id y; _ }) | Asg ("+=", { e = Id y; _ }, { e = Num (1, _); _ })); _ }
-      when x = name && y = name && not (touches name b) && not (Hashtbl.mem env.taken name) ->
+      when x = name && y = name && not (touches name b) && not (in_mem env name) ->
       (match cval env hi with
        | Some n when n >= 0 && n <= (if t = u8t then 255 else 65535) -> Some (name, t, lo, n)
        | _ -> None)
@@ -1033,7 +1118,7 @@ and switch env ln e b =
   (* (ラベルの並び, default か, 文) に分ける *)
   (* body は逆順。枝の最後（先頭）が break / return / continue でなければ、次の枝へ落ち抜ける *)
   let groups = ref [] and labels = ref [] and dflt = ref false and body = ref [] in
-  let ends = function { s = Break | Return _ | Continue; _ } :: _ -> true | _ -> false in
+  let ends = function { s = Break | Return _ | Continue | Goto _; _ } :: _ -> true | _ -> false in
   let close () =
     if !body <> [] || !labels <> [] || !dflt then groups := (List.rev !labels, !dflt, List.rev !body) :: !groups;
     labels := []; dflt := false; body := []
@@ -1090,7 +1175,7 @@ and local env (d : decl) =
   let scalar = is_int t || (match t with Ptr _ -> true | _ -> false) in
   match d.st, t with
   | (Typedef | Extern), _ | _, Fn _ -> []
-  | _ when d.st = Static || not scalar || is_long t || Hashtbl.mem env.taken d.name ->
+  | _ when d.st = Static || not scalar || is_long t || in_mem env d.name ->
     (* 固定の番地に置く。static なら初期化は起動時に 1 回、そうでなければ宣言の所で *)
     let l = fresh env (env.fname ^ "." ^ d.name) in
     env.tops <- A.Array (l, A.U8, int ln (size ln t), ln) :: env.tops;
@@ -1098,6 +1183,10 @@ and local env (d : decl) =
     let a = mk ln (A.Addr l) in
     (match d.init with
      | None -> []
+     | Some (I e | L [ I e ]) when scalar && not (is_long t) && d.st <> Static ->
+       (* メモリに置くスカラー: 定数でない値も入れられる *)
+       let p, x = collect env (fun () -> to_ty env e t) in
+       p @ [ A.Set (mk ln (A.Mem (hl ln t, a)), x) ]
      | Some (I e) when is_long t && d.st <> Static && cval env e = None ->
        let p, x = collect env (fun () -> to_ty env e t) in
        p @ (let q, () = collect env (fun () -> lcopy env ln a x) in q)
@@ -1152,6 +1241,7 @@ let scan_taken env tops =
   let rec st (s : stmt) =
     match s.s with
     | Expr e | Case e -> ex e
+    | Label (_, b) -> st b
     | Decl ds -> List.iter (fun d -> Option.iter ini d.init) ds
     | Block ss -> List.iter st ss
     | If (c, a, b) -> ex c; st a; Option.iter st b
@@ -1220,11 +1310,31 @@ let fall_through (tops : (int * top) list) =
   in
   go tops
 
-let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : int A.top list =
+(* 関数の中の飛び先と goto。同じ名前の飛び先と、ない飛び先への goto はエラー *)
+let has_goto (f_body : stmt list) =
+  let labels = Hashtbl.create 4 and gotos = ref [] in
+  let rec st (s : stmt) =
+    match s.s with
+    | Label (l, b) ->
+      if Hashtbl.mem labels l then err s.sln "飛び先 %s が 2 つある" l;
+      Hashtbl.replace labels l ();
+      st b
+    | Goto l -> gotos := (l, s.sln) :: !gotos
+    | Block ss -> List.iter st ss
+    | If (_, a, b) -> st a; Option.iter st b
+    | While (_, b) | Do (b, _) | Switch (_, b) | For (_, _, _, b) -> st b
+    | _ -> ()
+  in
+  List.iter st f_body;
+  List.iter (fun (l, ln) -> if not (Hashtbl.mem labels l) then err ln "飛び先がない: %s" l) !gotos;
+  Hashtbl.length labels > 0
+
+let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : int A.top list * string list =
   let env = {
     globals = Hashtbl.create 64; funs = Hashtbl.create 64; hfuns = Hashtbl.create 64; long_used = false; enums = Hashtbl.create 64;
     taken = Hashtbl.create 16; strs = Hashtbl.create 16; tops = []; inits = []; scope = []; used = []; pre = [];
     fname = ""; ret = Void; n = 0; conts = []; brk = []; tu = 0; ren = Hashtbl.create 8;
+    mem = false; fprefs = Hashtbl.create 8; fpcalls = Hashtbl.create 4;
   } in
   let tops = List.concat (List.mapi (fun k ts -> List.map (fun t -> k, t) ts) tus) in
   scan_taken env (List.map snd tops);
@@ -1342,6 +1452,7 @@ let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : 
           env.scope <- [];
           env.pre <- [];
           env.n <- 0;
+          env.mem <- has_goto f.body;
           env.ret <- (if f.name = "main" then Void else f.ret);
           let ps, entry =
             List.split
@@ -1350,7 +1461,7 @@ let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : 
                    if x = "" then err f.fln "%s: 名前のない引数" f.name;
                    (match t with Rec _ -> err f.fln "構造体の値は引数にできない（ポインタで渡す）" | _ -> ());
                    let h = fresh env x in
-                   if Hashtbl.mem env.taken x || is_long t then begin
+                   if in_mem env x || is_long t then begin
                      (* 番地を取られる引数は、入口でメモリへ写す。long は番地で渡されるので、4 バイトを写す *)
                      let l = fresh env (f.name ^ "." ^ x) in
                      env.tops <- A.Array (l, A.U8, int f.fln (size f.fln t), f.fln) :: env.tops;
@@ -1378,7 +1489,50 @@ let program ~(hl_sigs : string -> (string * hsig) list) (tus : top list list) : 
       fns
   in
   let long_import = if env.long_used then [ A.Import ("long.hl", 0) ] else [] in
-  long_import @ List.rev !imports @ List.rev env.tops @ fns
+  (* ポインタ経由で呼んだ形ごとに、大域変数、入口、中継を作る。入口は、同じ形でポインタにした関数の分だけ *)
+  let sorted h = List.sort compare (Hashtbl.fold (fun k v l -> (k, v) :: l) h []) in
+  let key (r, ps) = try Some (fpkey 0 r ps) with A.Error _ -> None in
+  let entries = ref [] in
+  let indirect =
+    List.concat_map
+      (fun (k, (r, ps)) ->
+        let name s = "fp." ^ k ^ "." ^ s in
+        let word t = if size 0 t = 1 then A.U8 else A.U16 in
+        let glob s t = A.Global (name s, word t, None) in
+        let mine = List.filter (fun (_, s) -> key s = Some k) (sorted env.fprefs) in
+        let wrappers =
+          List.map
+            (fun (g, (fr, fps)) ->
+              entries := (g ^ ".fp") :: !entries;
+              let casts =
+                match Hashtbl.find_opt env.hfuns g with
+                | Some (hps, _) when not (Hashtbl.mem env.funs g) -> hps
+                | _ -> List.map (hl 0) fps
+              in
+              let args =
+                List.mapi
+                  (fun i (t, h) ->
+                    let x = mk 0 (A.Var (name ("a" ^ string_of_int i))) in
+                    if h = word t then x else mk 0 (A.Cast (h, x)))
+                  (List.combine fps casts)
+              in
+              let c = mk 0 (A.Call (g, args)) in
+              let body =
+                if fr = Void then [ A.Do c ]
+                else [ A.Set (mk 0 (A.Var (name "ret")), if hl 0 fr = word fr then c else mk 0 (A.Cast (word fr, c))) ]
+              in
+              A.Fn ({ A.name = g ^ ".fp"; ps = []; ret = A.Unit; body; lut = false; inline = false;
+                      clobbers = None; task = false; pool = 0; self = "" }, 0))
+            mine
+        in
+        List.mapi (fun i t -> glob ("a" ^ string_of_int i) t) ps
+        @ (if r = Void then [] else [ glob "ret" r ])
+        @ [ A.Global (name "ptr", A.U16, None);
+            A.Indirect (name "call", name "ptr", List.map (fun (g, _) -> g ^ ".fp") mine, 0) ]
+        @ wrappers)
+      (sorted env.fpcalls)
+  in
+  long_import @ List.rev !imports @ indirect @ List.rev env.tops @ fns, !entries
 
 (* ---- 割り込みと main の両方から呼ぶ関数を、割り込み用に複製する ----
    hlang は局所変数を固定の番地に置くので、同じ関数を割り込みからも main からも呼ぶと、変数が壊れる（8 章）。
@@ -1418,7 +1572,7 @@ let rec map_s f (s : int A.stmt) : int A.stmt =
   | A.Wait v -> A.Wait (e v)
   | A.Each (x, t, body) -> A.Each (x, t, b body)
   | A.Stop (t, v) -> A.Stop (t, Option.map e v)
-  | (A.Break | A.Continue | A.Yield | A.Resume _) as s -> s
+  | (A.Break | A.Continue | A.Yield | A.Resume _ | A.Label _ | A.Goto _) as s -> s
 
 (* 本体が呼ぶ関数と、番地を取る名前 *)
 let refs body =
@@ -1446,13 +1600,18 @@ let refs body =
 
 let clone_isr (tops : int A.top list) =
   let fns = List.filter_map (function A.Fn (f, _) -> Some (f.A.name, f) | _ -> None) tops in
-  let calls g = match List.assoc_opt g fns with Some f -> fst (refs f.A.body) | None -> [] in
+  let indirects = List.filter_map (function A.Indirect (n, _, callees, _) -> Some (n, callees) | _ -> None) tops in
+  let calls g =
+    match List.assoc_opt g fns with
+    | Some f -> List.concat_map (fun h -> match List.assoc_opt h indirects with Some l -> l | None -> [ h ]) (fst (refs f.A.body))
+    | None -> []
+  in
   let rec reach seen = function
     | [] -> seen
     | g :: rest when List.mem g seen || not (List.mem_assoc g fns) -> reach seen rest
     | g :: rest -> reach (g :: seen) (calls g @ rest)
   in
-  let hooks = List.sort_uniq compare (List.concat_map (fun (_, f) -> snd (refs f.A.body)) fns) |> List.filter (fun g -> List.mem_assoc g fns) in
+  let hooks = List.sort_uniq compare (List.concat_map (fun (_, f) -> snd (refs f.A.body)) fns) |> List.filter (fun g -> List.mem_assoc g fns && not (is_entry g)) in
   let main = reach [] [ "main" ] and isr = reach [] hooks in
   let both = List.filter (fun g -> List.mem g main) isr in
   if both = [] then tops
@@ -1479,6 +1638,9 @@ let clone_isr (tops : int A.top list) =
   end
 
 let program ~hl_sigs tops =
-  let tops = program ~hl_sigs tops in
+  let tops, entries = program ~hl_sigs tops in
+  (* ポインタ経由で呼ばない形の入口は作っていないので、関数そのものを指す *)
+  let direct g = if is_entry g && not (List.mem g entries) then entry_of g else g in
+  let tops = List.map (function A.Fn (f, ln) -> A.Fn ({ f with A.body = List.map (map_s direct) f.body }, ln) | t -> t) tops in
   if not (List.exists (function A.Fn (f, _) -> f.A.name = "main" | _ -> false) tops) then err 0 "main がない";
   clone_isr tops

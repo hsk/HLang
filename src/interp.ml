@@ -20,6 +20,17 @@ type task = Idle | Fresh | Paused of (unit, unit) Effect.Deep.continuation
 exception Brk
 exception Cont
 exception Ret of int
+exception Gt of string
+
+(* 文の中（入れ子も）に、その飛び先があるか *)
+let rec holds l s =
+  let any = List.exists (holds l) in
+  match s with
+  | Label m -> m = l
+  | If (_, t, f) -> any t || any f
+  | Match (_, arms, other) -> List.exists (fun (_, b) -> any b) arms || any (Option.value ~default:[] other)
+  | While (_, b) | For (_, _, _, b) | Each (_, _, b) -> any b
+  | _ -> false
 
 let mask = Check.mask
 let str_base = 0x8000                          (* 文字列と表を置く場所（番地そのものに意味はない） *)
@@ -99,6 +110,11 @@ let load (p : Check.prog) w =
       let s v = if v >= 0x8000 then v - 0x10000 else v in
       (s a * s b) asr n land 0xffff
     | None, "fmulu", [ a; b; n ] -> (a * b) lsr n land 0xffff
+    | None, _, _ when List.exists (fun (n, _, _) -> n = f) p.indirects ->
+      let _, ptr, _ = List.find (fun (n, _, _) -> n = f) p.indirects in
+      let a = Hashtbl.find globs ptr in
+      let g = List.find (fun (g : ty fn) -> Hashtbl.find addrs g.name = a) p.fns in
+      call g.name []
     | None, _, _ -> w.ext f args
     | Some g, _, _ ->
       let vars = Hashtbl.create 16 in
@@ -175,7 +191,27 @@ let load (p : Check.prog) w =
     | Cast (Bool, a) -> Bool.to_int (ev a <> 0)
     | Cast (t, a) when wide t && a.a = I8 -> let v = ev a in (if v > 127 then v - 256 else v) land mask t
     | Cast (t, a) -> ev a land mask t
-  and block vars ss = List.iter (stmt vars) ss
+  and block vars ss = jumps vars ss (fun () -> List.iter (stmt vars) ss)
+  (* goto: 飛び先がこの並びの中にあれば、そこから続ける。なければ外へ *)
+  and jumps vars ss act =
+    try act () with Gt l when List.exists (holds l) ss -> burn (); jumps vars ss (fun () -> seek vars l ss)
+  (* 並びの中の飛び先から、並びの終わりまで *)
+  and seek vars l = function
+    | [] -> ()
+    | s :: rest when holds l s -> enter vars l s; List.iter (stmt vars) rest
+    | _ :: rest -> seek vars l rest
+  (* 文の中の飛び先から、その文の終わりまで *)
+  and enter vars l s =
+    let into b = jumps vars b (fun () -> seek vars l b) in
+    let has = List.exists (holds l) in
+    match s with
+    | Label _ -> ()
+    | If (_, t, f) -> into (if has t then t else f)
+    | Match (_, arms, other) ->
+      into (match List.find_opt (fun (_, b) -> has b) arms with Some (_, b) -> b | None -> Option.get other)
+    | While (_, b) ->
+      (try (try into b with Cont -> ()); stmt vars s with Brk -> ())
+    | _ -> failwith "goto の飛び先に入れない"
   and stmt vars = function
     | Let (x, _, e) -> Hashtbl.replace vars x (eval vars e)
     | Set ({ x = Var x; _ }, e) -> Hashtbl.replace vars x (eval vars e)
@@ -207,6 +243,8 @@ let load (p : Check.prog) w =
       (match List.find_opt hit arms, other with
        | Some (_, b), _ | None, Some b -> block vars b
        | None, None -> ())
+    | Label _ -> ()
+    | Goto l -> raise (Gt l)
     | Break -> raise Brk
     | Continue -> raise Cont
     | Return None -> raise (Ret 0)

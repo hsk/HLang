@@ -20,6 +20,7 @@ type prog = {
   exts : (string * ((ty * string) list * ty * int * string list)) list;
     (* 名前, (引数, 戻り, 番地, 壊すレジスタ)。番地が -1 なら、asms にある関数（名前のラベルを呼ぶ） *)
   asms : (string * Asm.line list) list;                    (* アセンブラで書いた関数の本体 *)
+  indirects : (string * string * string list) list;        (* 番地で呼ぶ中継: 名前, 番地の大域変数, 飛びうる関数 *)
 }
 
 (* アセンブラの関数が壊すレジスタ: 命令が書くもの（add ix,de のように、最初のオペランドのレジスタも数える）。
@@ -221,7 +222,10 @@ let rec chk env want e =
       match e.x with
       | Int _ | Glob _ | Lut _ | Running _ -> assert false
       | Addr v ->
-        if Hashtbl.mem env.fns v then (env.hooks <- v :: env.hooks; { x = Addr v; a = U16 })
+        if Hashtbl.mem env.fns v then begin
+          if not (String.ends_with ~suffix:".fp" v) then env.hooks <- v :: env.hooks;
+          { x = Addr v; a = U16 }
+        end
         else if Hashtbl.mem env.tables v then { x = Addr v; a = U16 }
         else if Hashtbl.mem env.svars v then { x = Addr v; a = Ptr (Hashtbl.find env.svars v) }
         else err ln "& で番地を取れるのは、引数のない関数と、表・配列だけ: %s" v
@@ -494,6 +498,7 @@ and stmt env ln s : ty stmt list =
                err ln "match に抜けがある: %s" (String.concat ", " (List.map fst missing))
            | _ -> err ln "u8 の match には _ => が必要");
         Match (e, arms, other)
+    | (Label _ | Goto _) as s -> fun () -> s              (* 飛び先があることは、作る側（Clower）が確かめる *)
     | (Break | Continue) as s ->
       if env.loops = 0 then err ln "ループの外では使えない";
       fun () -> s
@@ -551,7 +556,7 @@ and stmt env ln s : ty stmt list =
 (* どの道を通っても return するか *)
 let rec returns ss =
   match List.rev ss with
-  | Return _ :: _ -> true
+  | (Return _ | Goto _) :: _ -> true
   | If (_, t, f) :: _ -> returns t && returns f
   | Match (_, arms, other) :: _ ->
     List.for_all (fun (_, b) -> returns b) arms && (match other with Some b -> returns b | None -> true)
@@ -596,6 +601,7 @@ let check (tops : int top list) : prog =
   List.iter (fun (f, t) -> Hashtbl.replace builtin f (); Hashtbl.replace env.sigs f ([ t; t; U8 ], t)) [ "fmul", I16; "fmulu", U16 ];
   (* 1 回目: 名前と型を集める。関数は定義より前で呼べる。 *)
   let globals = ref [] and exts = ref [] and arrays = ref [] and datas = ref [] and asms = ref [] in
+  let indirects = ref [] in
   List.iter
     (function
       | Const (x, e) -> define e.a x; Hashtbl.replace env.consts x (const e.a e)
@@ -709,7 +715,14 @@ let check (tops : int top list) : prog =
         define ln name;
         Hashtbl.replace env.sigs name (List.map fst ps, ret);
         exts := (name, (ps, ret, -1, asm_clob lines)) :: !exts;
-        asms := (name, lines) :: !asms)
+        asms := (name, lines) :: !asms
+      | Indirect (name, ptr, callees, ln) ->
+        define ln name;
+        Hashtbl.replace env.sigs name ([], Unit);
+        let lines = Asm.[ Ins ("ld", [ R "hl"; M (I (Sym ptr)) ]); Ins ("jp", [ M (R "hl") ]) ] in
+        exts := (name, ([], Unit, -1, asm_clob lines)) :: !exts;
+        asms := (name, lines) :: !asms;
+        indirects := (name, ptr, callees) :: !indirects)
     tops;
   env.nohoist <- None;
   (* 2 回目: 関数の本体 *)
@@ -740,6 +753,8 @@ let check (tops : int top list) : prog =
         | _ -> None)
       tops
   in
+  (* 番地で呼ぶ中継は、同じ形の関数をどれでも呼びうる *)
+  List.iter (fun (name, _, callees) -> graph := (name, callees) :: !graph) !indirects;
   (* 再帰の検査: 呼び出しをたどって自分に戻らないこと *)
   let rec visit path f =
     if List.mem f path then
@@ -764,7 +779,7 @@ let check (tops : int top list) : prog =
           (String.concat ", " (List.rev both)) h)
     env.hooks;
   { globals = List.rev !globals; arrays = List.rev !arrays; datas = List.rev !datas; luts = [];
-    fns; exts = List.rev !exts; pools = List.rev !pools; asms = List.rev !asms }
+    fns; exts = List.rev !exts; pools = List.rev !pools; asms = List.rev !asms; indirects = List.rev !indirects }
 
 (* for e in タスク を、普通の文に直す。フレームを先頭から順に見て、空きでないものだけ本体を実行する。
    増やすのを先頭でやるので、本体の continue はそのまま次の個体へ進む。 *)

@@ -26,7 +26,7 @@ let rec pure_s luts = function
     pure_e luts e
     && List.for_all (pure_s luts) (List.concat_map snd arms @ Option.value ~default:[] other)
   | Break | Continue | Return None -> true
-  | Yield | Wait _ | Resume _ | Each _ | Stop _ -> false
+  | Yield | Wait _ | Resume _ | Each _ | Stop _ | Label _ | Goto _ -> false
 
 (* 式の中の lut fn の呼び出しを、表引きに直す *)
 let rec map_e luts (e : ty expr) : ty expr =
@@ -56,7 +56,7 @@ let rec map_s luts s =
   | Match (v, arms, other) -> Match (e v, List.map (fun (ps, body) -> ps, b body) arms, Option.map b other)
   | Return (Some v) -> Return (Some (e v))
   | Do v -> Do (e v)
-  | (Break | Continue | Return None | Yield | Wait _ | Resume _ | Each _ | Stop _) as s -> s
+  | (Break | Continue | Return None | Yield | Wait _ | Resume _ | Each _ | Stop _ | Label _ | Goto _) as s -> s
 
 let apply (p : Check.prog) : Check.prog =
   let luts = List.filter_map (fun (f : ty fn) -> if f.lut then Some f.name else None) p.fns in

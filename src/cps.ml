@@ -205,10 +205,31 @@ let merge (env : env) ss =
 
 let pass (env : env) vars = List.map (fun x -> fst (List.assoc x env)) vars
 
+(* 文の並びの中（入れ子も）に、goto の飛び先があるか *)
+let rec labeled ss =
+  List.exists
+    (function
+      | A.Label _ -> true
+      | If (_, t, f) -> labeled t || labeled f
+      | Match (_, arms, other) -> List.exists (fun (_, b) -> labeled b) arms || labeled (Option.value ~default:[] other)
+      | While (_, b) | For (_, _, _, b) | Each (_, _, b) -> labeled b
+      | _ -> false)
+    ss
+
 let rec block lp env ss (k : env -> term) : term =
   match ss with
   | [] -> k env
-  | s :: rest -> stmt lp env s (fun env -> block lp env rest k)
+  | A.Label l :: rest ->
+    (* 飛び先は引数のない継続。goto のある関数では、変数はメモリにある（Clower）ので、持ち回る値はない *)
+    let l = Ir.label l in
+    LetK ([ { k = l; ps = []; body = block lp env rest k } ], Jump (l, []))
+  | s :: rest ->
+    let went = ref false in
+    let t = stmt lp env s (fun env -> went := true; block lp env rest k) in
+    if !went || not (labeled rest) then t
+    else
+      (* break や goto の後ろでも、飛び先があれば続きを作る。誰も飛ばない継続の中に置く *)
+      LetK ([ { k = fresh "dead"; ps = []; body = block lp env rest k } ], t)
 
 and stmt lp (env : env) (s : A.ty A.stmt) (k : env -> term) : term =
   match s with
@@ -236,6 +257,8 @@ and stmt lp (env : env) (s : A.ty A.stmt) (k : env -> term) : term =
   | Stop (_, Some e) ->
     (* 続きの番地の上位バイトを 0 にすれば、その枠は空きになる *)
     exp env e (fun a -> let m = fresh "t" in Let (m, U16, Bin ("-", a, C 1), Store (U8, V m, C 0, k env)))
+  | Label _ -> k env                              (* block が扱う *)
+  | Goto l -> Jump (Ir.label l, [])
   | Break -> let l = Option.get lp in Jump (l.brk, pass env l.vars)
   | Continue -> let l = Option.get lp in Jump (l.cont, pass env l.vars)
   | If (c, t, f) ->

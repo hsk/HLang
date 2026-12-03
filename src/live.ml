@@ -73,7 +73,8 @@ let annotate (f : Ir.fn) : t =
               Hashtbl.replace kfv k.k fv;
               changed := true
             end;
-            { k = k.k; ps = k.ps; body; loop = SS.mem k.k (targets k.body); used = SS.mem k.k all })
+            (* 誰も飛ばない継続でも、中に goto の飛び先があれば出す *)
+            { k = k.k; ps = k.ps; body; loop = SS.mem k.k (targets k.body); used = SS.mem k.k all || Ir.has_label k.body })
           ks
       in
       let body = go body in

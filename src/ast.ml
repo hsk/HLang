@@ -51,6 +51,8 @@ type 'a stmt =
   | Resume of string                           (* タスクを次の yield まで進める *)
   | Each of string * string * 'a stmt list     (* for e in タスク: 動いている個体を順に見る *)
   | Stop of string * 'a expr option            (* stop タスク / stop 個体: 止める *)
+  | Label of string                            (* 飛び先（C の goto 用。hlang の文法にはない） *)
+  | Goto of string
 
 type 'a fn = {
   name : string;
@@ -74,6 +76,8 @@ type 'a top =
   | StructDef of string * (string * ty) list * int
   | Fn of 'a fn * int
   | Import of string * int                     (* import "ファイル" *)
+  | Indirect of string * string * string list * int
+    (* 番地で呼ぶための中継（C の関数ポインタ）: 名前, 飛び先の番地を入れる大域変数, 飛びうる関数 *)
   | Extern of string * (ty * string) list * ty * 'a expr * string list option * int
     (* 引数は (型, レジスタ)。最後のリストは壊すレジスタ。書かなければ全部壊すとみなす。 *)
   | AsmFn of string * (ty * string) list * ty * Asm.line list * int
