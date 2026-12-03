@@ -854,7 +854,8 @@ let rec fill env ln t (q : init list ref) : item list =
   | Rec tag ->
     let r = Hashtbl.find structs tag in
     let mems = if r.union then (match r.mems with m :: _ -> [ m ] | [] -> []) else r.mems in
-    let pad items = items @ List.init (size ln t - List.length items) (fun _ -> B 0) in
+    let width = List.fold_left (fun n -> function B _ -> n + 1 | W _ -> n + 2) 0 in    (* 番地は 2 バイト *)
+    let pad items = items @ List.init (size ln t - width items) (fun _ -> B 0) in
     let members q = List.concat_map (fun (_, mt) -> fill env ln mt q) mems in
     (match !q with
      | L items :: rest -> q := rest; pad (members (ref items))
