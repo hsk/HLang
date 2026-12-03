@@ -71,7 +71,7 @@ fn sprite_pattern(pat: u8, data_: u16) {
 // ---- PSG ----
 extern fn gicini() @ 0x0090                            // PSG を初期化する
 extern fn wrtpsg(r: u8 @ a, v: u8 @ e) @ 0x0093        // PSG のレジスタ r に v を書く
-extern fn rdpsg(r: u8 @ a) -> u8 @ 0x0096
+extern fn rdpsg(r: u8 @ a) -> u8 @ 0x0096             // .COM では割り込み禁止で戻る。必要なら呼んだ後に ei()
 
 fn tone(ch: u8, period: u16) {                         // ch: 0〜2。period: 111861 / 周波数
   wrtpsg(ch << 1, period as u8)
