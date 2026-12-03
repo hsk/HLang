@@ -58,6 +58,8 @@ and sdesc =
   | Switch of expr * stmt
   | Case of expr
   | Default
+  | Goto of string
+  | Label of string * stmt      (* 飛び先と、そのすぐ後ろの文 *)
   | Break
   | Continue
   | Return of expr option
@@ -425,9 +427,9 @@ let parse (ts : tok array) : top list =
     | Id "break" -> adv (); need ";"; mk Break
     | Id "continue" -> adv (); need ";"; mk Continue
     | Id "return" -> adv (); if p ";" then mk (Return None) else (let e = expr () in need ";"; mk (Return (Some e)))
-    | Id "goto" -> err n "goto は未対応"
+    | Id "goto" -> adv (); let l = ident () in need ";"; mk (Goto l)
     | Asm s -> adv (); ignore (p ";"); mk (AsmS s)
-    | Id _ when peek2 () = P ":" && not (is_type_start ()) -> err n "ラベルは未対応"
+    | Id l when peek2 () = P ":" && not (is_type_start ()) -> adv (); adv (); mk (Label (l, stmt ()))
     | _ when is_type_start () -> mk (Decl (decls ()))
     | _ -> let e = expr () in need ";"; mk (Expr e)
   and block () = if p "}" then [] else (let s = stmt () in s :: block ())

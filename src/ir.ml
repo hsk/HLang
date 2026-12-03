@@ -51,6 +51,17 @@ type fn = {
   clobbers : string list option; (* clobbers(...) と書いてあれば、壊してよいレジスタ（8bit の名前と ix, iy） *)
 }
 
+(* goto の飛び先の継続の名前 *)
+let label l = "goto." ^ l
+let is_label k = String.starts_with ~prefix:"goto." k
+
+(* goto の飛び先がある関数か。継続を入れ子の外からも指すので、中間表現の最適化とインライン展開はしない *)
+let rec has_label = function
+  | Let (_, _, _, k) | Store (_, _, _, k) | Out (_, _, k) | Call (_, _, _, k) | Yield k -> has_label k
+  | LetK (ks, b) -> has_label b || List.exists (fun (k : kont) -> is_label k.k || has_label k.body) ks
+  | If (_, _, _, _, a, b) -> has_label a || has_label b
+  | Jump _ | Switch _ | Ret _ -> false
+
 (* ---- 読める形にする ---- *)
 
 let ty = function U8 -> "u8" | U16 -> "u16"

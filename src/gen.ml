@@ -1283,6 +1283,20 @@ let fn ~info ~exts ~home ~pick (f : Ir.fn) (body : L.t) : (line * float) list * 
       distinct rest
   in
   distinct f.ps;
+  let rec register (t : L.t) =
+    match t.n with
+    | L.Let (_, _, _, k) | L.Store (_, _, _, k) | L.Out (_, _, k) | L.Call (_, _, _, k) | L.Yield k -> register k
+    | L.LetK (ks, b) ->
+      List.iter
+        (fun (k : L.kont) ->
+          if Ir.is_label k.k then Hashtbl.replace c.konts k.k (k.ps, k.body.lv);
+          register k.body)
+        ks;
+      register b
+    | L.If (_, _, _, _, a, b) -> register a; register b
+    | L.Jump _ | L.Switch _ | L.Ret _ -> ()
+  in
+  register body;
   rem c (Printf.sprintf "%s %s(%s)%s" (if f.task then "task" else "fn") f.name (show_params c f.ps)
            (match f.ret with Some U8 -> " -> A" | Some U16 -> " -> HL" | None -> ""));
   label c f.name;

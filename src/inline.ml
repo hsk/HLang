@@ -85,7 +85,7 @@ let program (fns : fn list) : fn list =
     (fun (f : fn) -> List.iter (fun g -> Hashtbl.replace sites g (1 + Option.value ~default:0 (Hashtbl.find_opt sites g))) (calls [] f.body))
     fns;
   let ok (g : fn) =
-    (not g.task) && g.self = None && g.name <> "main" && (not (has_yield g.body))
+    (not g.task) && g.self = None && g.name <> "main" && (not (has_yield g.body)) && (not (has_label g.body))
     && not (List.mem g.name (calls [] g.body))
     && (g.inline || size g.body <= tiny)
   in
