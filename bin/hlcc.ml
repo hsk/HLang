@@ -9,12 +9,16 @@
      -com     MSX-DOS の .COM（0x100 から）。stdio.h の printf などが使える
      -megarom メガロム（ASCII8）。プログラムは 24KB、必要なら 32KB。残りは -bank のデータバンク
      -bank f  メガロムのデータのバンク（8KB ごと）として、ファイル f を ROM の後ろに足す。初めのものが 3 番
+     -org a   番地 a から置く素のバイナリ（.bin）。ヘッダはなく、start は変数を整えて main を呼び、ret で戻る。
+              ほかのプログラムから読み込んで、--syms の番地で関数を呼ぶ形（例: ゲームに足す描画）
+     -ram a   変数を置く番地（既定は 0xe000。-org と使う）
    #include "msx.hl" のように .hl を取り込むと、hlang のライブラリの関数を C から呼べる。 *)
 
 open Hlang
 
 let () =
   let files = ref [] and mode = ref "rom" and opt = ref true and target = ref msx and incs = ref [] and banks = ref [] in
+  let raw = ref false in
   let rec args = function
     | [] -> ()
     | "-O0" :: r -> opt := false; args r
@@ -23,6 +27,11 @@ let () =
     | "-com" :: r -> target := com; args r
     | "-megarom" :: r -> target := msx8; args r
     | "-bank" :: f :: r -> banks := !banks @ [ f ]; args r
+    | "-org" :: a :: r ->
+      raw := true;
+      target := { !target with org = int_of_string a; head = []; exit = Asm.[ Ins ("ret", []) ]; calslt = false };
+      args r
+    | "-ram" :: a :: r -> target := { !target with ram = int_of_string a }; args r
     | a :: r when String.starts_with ~prefix:"-D" a ->
       let d = String.sub a 2 (String.length a - 2) in
       (match String.index_opt d '=' with
@@ -34,7 +43,7 @@ let () =
     | a :: r -> files := !files @ [ a ]; args r
   in
   args (List.tl (Array.to_list Sys.argv));
-  if !files = [] then (prerr_endline "使い方: hlcc file.c ... [-Ipath] [-DNAME[=値]] [-O0] [-sms] [-com] [-r800] [-megarom [-bank f ...]] [--asm|--list|--syms|--run]"; exit 2);
+  if !files = [] then (prerr_endline "使い方: hlcc file.c ... [-Ipath] [-DNAME[=値]] [-O0] [-sms] [-com] [-r800] [-megarom [-bank f ...]] [-org a [-ram a]] [--asm|--list|--syms|--run]"; exit 2);
   let slurp f =
     let ic = open_in_bin f in
     let s = really_input_string ic (in_channel_length ic) in
@@ -64,6 +73,12 @@ let () =
      | "run" ->
        let s = run r ~ext:(fun name args -> (match name, args with "chput", [ c ] -> print_char (Char.chr c) | _ -> ()); 0) in
        Printf.printf "\n[%d T ステート, %d バイト]\n" s.t (String.length r.bin)
+     | "rom" when !raw ->
+       let out = Filename.remove_extension (List.hd !files) ^ ".bin" in
+       let oc = open_out_bin out in
+       output_string oc r.bin;
+       close_out oc;
+       Printf.printf "%s: %d バイト（0x%04x〜0x%04x）\n" out (String.length r.bin) r.org (r.org + String.length r.bin - 1)
      | "rom" ->
        let out = Filename.remove_extension (List.hd !files) ^ (if !target == sms then ".sms" else if !target == com then ".com" else ".rom") in
        let img = try rom r with Ast.Error (_, m) -> prerr_endline m; exit 1 in
