@@ -251,10 +251,12 @@ let writes (op, args) =
   | _, M _ :: _ when List.mem op ("ld" :: "inc" :: "dec" :: rot) -> []
   | ("res" | "set"), [ _; M _ ] -> []
   | ("add" | "adc" | "sbc"), R "hl" :: _ -> [ "h"; "l" ]
+  | "add", R (("ix" | "iy") as r) :: _ -> [ r ]           (* add ix,de は A ではなく IX を書く *)
   | ("cpl" | "neg" | "daa" | "rlca" | "rrca" | "rla" | "rra" | "rld" | "rrd"), _ -> [ "a" ]
   | _ when List.mem op alu -> [ "a" ]
   | "ex", [ R "de"; R "hl" ] -> [ "d"; "e"; "h"; "l" ]
   | "ex", [ M (R "sp"); R "hl" ] -> [ "h"; "l" ]
+  | "ex", [ M (R "sp"); R (("ix" | "iy") as r) ] -> [ r ]
   | "ex", _ -> [ "a" ]
   | "djnz", _ -> [ "b" ]
   | ("ldi" | "ldd" | "ldir" | "lddr"), _ -> [ "b"; "c"; "d"; "e"; "h"; "l" ]

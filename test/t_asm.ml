@@ -60,7 +60,7 @@ let () =
   end;
   (* 3. 「命令が書き換えるレジスタ」の表を、エミュレータで実際に走らせて確かめる。
      値を変えて何度か走らせ、変わったレジスタがすべて表に入っていること。 *)
-  let names = [| "b"; "c"; "d"; "e"; "h"; "l"; ""; "a" |] in
+  let names = [| "b"; "c"; "d"; "e"; "h"; "l"; ""; "a"; "ix"; "ix"; "iy"; "iy" |] in
   let st = Random.State.make [| 1 |] in
   List.iter
     (fun (line, bin) ->
