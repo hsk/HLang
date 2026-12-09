@@ -3,6 +3,7 @@
 module Asm = Asm
 module Dis = Dis
 module Ann = Ann
+module Reach = Reach
 module Zma = Zma
 module Cpp = Cpp
 module Clower = Clower

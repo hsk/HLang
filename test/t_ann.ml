@@ -157,4 +157,19 @@ let () =
   check "同じ名前が 2 か所" (err "label 0x4000 x\nlabel 0x4001 X\n");
   check "ラベルがない" (err "data nothing dw\n");
   check "ROM の外の data" (err "data 0x8000-0x8001 db\n");
+  (* 入口・跳び表・自己書き換えと、到達可能性の解析（--reach） *)
+  let rrom = bytes [ 0xcd; 0x06; 0x40; 0xe9; 0x00; 0x00; 0xc9; 0x00; 0x06; 0x40; 0x03; 0x40 ] in
+  let rann = "entry 0x4000\njtbl 0x4008 2 2\nsmc 0x4006 0x4000 op a,(ix+E)\n" in
+  let rout = String.concat "\n" (Reach.run (Ann.parse rann) ~default_org:0x4000 ~entries:[] ~truth:None rrom) in
+  check "reach の命令の数" (has rout "命令の開始 3 件");
+  check "reach の間接分岐" (has rout "jp (hl)");
+  check "reach の未到達" (has rout "4004-4005" && has rout "4007-4007");
+  check "reach の自己書き換え" (has rout "op a,(ix+E)");
+  let rout = String.concat "\n"
+      (Reach.run (Ann.parse (rann ^ "data 0x4006-0x4006 db\n")) ~default_org:0x4000 ~entries:[] ~truth:None rrom) in
+  check "reach の競合" (has rout "データとして注釈されています");
+  let out, _ = text rann rrom in
+  check "smc のテンプレート表示" (has out "op a,(ix+E)");
+  check "jtbl の書式エラー" (err "jtbl 0x4000 5 2\n");
+  check "smc の書式エラー" (err "smc 0x4000 0x4001\n");
   if !fails > 0 then exit 1 else print_endline "ann: ok"

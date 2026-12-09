@@ -20,6 +20,11 @@
                               --mapper ascii8|ascii16|sega  バンクのある ROM（注釈の mapper と同じ）
                               --bank-files  バンクごとに ; --- FILE: bankNN.asm --- の区切りを入れる
                               --from N --count N  ファイルの位置 N から、N バイトだけ出す
+                              --reach  到達可能性の解析。入口（注釈の entry と --entry）から制御フローを辿り、
+                                     命令・データ・未到達への分類と、競合・未解決の間接分岐を報告する
+                              --entry N  --reach の入口を足す（何度でも。注釈の entry と同じ）
+                              --truth F  --reach では F（命令開始番地の表）と分類を突き合わせる。
+                                     .zma .asm の組み立てでは、命令開始番地の表を F に書く（ground truth）
      hlc extract a.asm a.hla         編集した --asm の出力から注釈（ラベル・コメント・データの形式）を取り出して書く
      hlc rename OLD NEW ファイル...   ラベル名を変える（.hla は label と data の行だけ、ほかはコメントと文字列の外だけ）
      hlc split a.asm src             区切り（; --- FILE: 名前 ---）で src/*.asm と src/main.asm（include の並び）に分ける
@@ -79,6 +84,7 @@ let () =
   let org = ref None and data = ref [] and defs = ref [] and incs = ref [] in
   let dis = ref false and ann = ref None and mapper = ref None and auto = ref true and bank_files = ref false in
   let from = ref None and count = ref None in
+  let reach = ref false and entries = ref [] and truth = ref None in
   let rec args = function
     | [] -> ()
     | "-O0" :: r -> opt := false; args r
@@ -86,6 +92,9 @@ let () =
     | "-r800" :: r -> Alloc.r800 := true; Z80.r800 := true; args r
     | "--org" :: v :: r -> org := Some (int_of_string v); args r
     | "--dis" :: r -> dis := true; args r
+    | "--reach" :: r -> reach := true; args r
+    | "--entry" :: v :: r -> entries := (None, int_of_string v) :: !entries; args r
+    | "--truth" :: v :: r -> truth := Some v; args r
     | "--ann" :: v :: r -> ann := Some v; args r
     | "--mapper" :: v :: r -> mapper := Some v; args r
     | "--no-auto" :: r -> auto := false; args r
@@ -116,6 +125,20 @@ let () =
     let bin = slurp !file in
     let default_org = if ext = ".rom" then 0x4000 else 0 in
     let asm = !mode = "asm" in
+    if !reach then begin
+      let name = Option.value !ann ~default:"" in
+      let truth_addrs = Option.map (fun f ->
+          List.filter_map (fun s ->
+              let s = String.trim s in
+              if s = "" || s.[0] = '#' then None
+              else int_of_string_opt (if String.starts_with ~prefix:"0x" s then s else "0x" ^ s))
+            (String.split_on_char '\n' (slurp f))) !truth in
+      let lines = with_ann name (fun () ->
+          let t = match !ann with Some f -> Ann.parse (slurp f) | None -> Ann.empty in
+          Reach.run t ?org:!org ?mapper:!mapper ~default_org ~data:!data ~entries:!entries ~truth:truth_addrs bin) in
+      List.iter print_endline lines;
+      exit 0
+    end;
     if !ann = None && !mapper = None && !from = None && !count = None && !auto && not !bank_files && not asm then
       print_string (Dis.zma ~org:(Option.value !org ~default:default_org) ~data:!data bin)
     else begin
@@ -137,9 +160,15 @@ let () =
       | Some p -> slurp p
       | None -> raise (Asm.Error ("ファイルがない: " ^ f))
     in
-    match Zma.assemble ?org:!org ~read:rd ~defs:!defs (slurp !file) with
+    let starts = ref [] in
+    match Zma.assemble ?org:!org ~read:rd ~defs:!defs ~starts (slurp !file) with
     | exception Asm.Error m -> fail 0 m
     | org, bin, _ ->
+      (match !truth with
+       | Some f ->
+         spit f (String.concat "" (List.map (Printf.sprintf "%04x\n") (List.sort_uniq compare !starts)));
+         Printf.printf "%s: 命令の開始 %d 件\n" f (List.length !starts)
+       | None -> ());
       let out = Filename.remove_extension !file ^ ".bin" in
       let oc = open_out_bin out in
       output_string oc bin;

@@ -13,6 +13,13 @@
                                      次のラベルがなければ、次の data やバンクの終わりまで。表の終わりにはラベルを付ける
      file    0x4800 enemy.asm        --asm の出力で、この番地の行から先を別のファイルにする区切り（; --- FILE: enemy.asm ---）。
                                      hlc split で src/*.asm と main.asm（include の並び）に分け、hlc join で 1 本に戻せる
+     entry   0x4010                  到達可能性の解析（--reach）の入口。何行でも書ける
+     jtbl    0x5000 2 16             跳び表。基底番地、1 件のバイト数、件数。範囲でも書ける（jtbl 0x5000-0x501f 2）
+                                     バイト数 1 は「基底 + バイト値」、2 はワードの値そのものが行き先番地。
+                                     3 は各エントリが命令そのもの（jp 命令の並びなど）で、先頭を入口として辿る
+     smc     0x4010 0x4020 op (E&7),(ix+E)
+                                     自己書き換え。0x4010 の命令は、0x4020 のコードが実行時に書き換える。
+                                     逆アセンブルではリテラルの命令でなく、後ろに書いたテンプレートの形で出す
 
    データの形式（後ろに 1 行の数を付けられる。data 0x5000-0x50ff dw 4）
      db       defb（既定 8 個）      text   defb（既定 16 個）。ASCII を後ろに添える
@@ -50,9 +57,13 @@ type t = {
   comments : (int * loc * string) list;
   data : (int * start * fmt * int) list;     (* 行番号、範囲、形式、1 行の数（0 は既定） *)
   files : (int * loc * string) list;
+  entries : (int * loc) list;                (* 行番号、到達可能性の解析の入口 *)
+  jtbls : (int * loc * int * int) list;      (* 行番号、基底、1 件のバイト数、件数 *)
+  smcs : (int * loc * loc * string) list;    (* 行番号、命令の番地、書き換え元の番地、テンプレート *)
 }
 
-let empty = { org = None; mapper = None; banks = []; labels = []; comments = []; data = []; files = [] }
+let empty = { org = None; mapper = None; banks = []; labels = []; comments = []; data = []; files = [];
+              entries = []; jtbls = []; smcs = [] }
 
 (* ---- 数と名前 ---- *)
 
@@ -145,12 +156,34 @@ let parse text =
         | "file" ->
           if rest = "" || String.contains rest ' ' then fail ln "file 番地 名前（名前に空白は使えません）";
           t := { !t with files = (ln, loc ln a, rest) :: !t.files }
+        | "entry" -> t := { !t with entries = (ln, loc ln a) :: !t.entries }
+        | "jtbl" ->
+          let size, count = match words rest with
+            | [ sz ] ->                                   (* 範囲の形: jtbl 0x5000-0x501f 2 *)
+              let sz = num ln sz in
+              (match String.split_on_char '-' a with
+               | [ x; y ] ->
+                 let bytes = snd (loc ln y) - snd (loc ln x) + 1 in
+                 if bytes <= 0 || bytes mod sz <> 0 then fail ln "範囲が 1 件のバイト数で割り切れません: %s" a;
+                 sz, bytes / sz
+               | _ -> fail ln "jtbl は 基底 バイト数 件数 か、範囲 バイト数 のように書きます")
+            | [ sz; n ] -> num ln sz, num ln n
+            | _ -> fail ln "jtbl は 基底 バイト数 件数 か、範囲 バイト数 のように書きます" in
+          if size < 1 || size > 3 then fail ln "jtbl のバイト数は 1 か 2 か 3 です: %d" size;
+          if count < 1 then fail ln "jtbl の件数は 1 以上です: %d" count;
+          let base = match String.split_on_char '-' a with [ x; _ ] -> x | _ -> a in
+          t := { !t with jtbls = (ln, loc ln base, size, count) :: !t.jtbls }
+        | "smc" ->
+          let w, tmpl = cut rest in
+          if tmpl = "" then fail ln "smc は 番地 書き換え元の番地 テンプレート のように書きます";
+          t := { !t with smcs = (ln, loc ln a, loc ln w, tmpl) :: !t.smcs }
         | _ -> fail ln "知らない行です: %s" cmd
       end)
     (String.split_on_char '\n' text);
   let t = !t in
   { t with banks = List.rev t.banks; labels = List.rev t.labels; comments = List.rev t.comments;
-           data = List.rev t.data; files = List.rev t.files }
+           data = List.rev t.data; files = List.rev t.files; entries = List.rev t.entries;
+           jtbls = List.rev t.jtbls; smcs = List.rev t.smcs }
 
 (* ---- ROM の配置 ----
    バンクがなければ、ROM 全体が org から 1 つ続く。あれば、同じ大きさのバンクに分けて、それぞれが現れる番地を持つ。
@@ -231,6 +264,9 @@ type resolved = {
   notes : (int, string list) Hashtbl.t;                  (* 新しいものが先 *)
   ranges : (int * int * fmt * int) list;                 (* ファイルの位置 [下, 上)、形式、1 行の数 *)
   cuts : (int, string) Hashtbl.t;                        (* ファイルの区切り。key と名前 *)
+  entries : int list;                                    (* 到達可能性の解析の入口（key） *)
+  jtbls : (int * int * int) list;                        (* 跳び表: 基底（key）、1 件のバイト数、件数 *)
+  smcs : (int, int * string) Hashtbl.t;                  (* 自己書き換え: 命令の key -> 書き換え元の key とテンプレート *)
 }
 
 (* extra は、注釈の外で指定したデータの範囲（番地の [下, 上)。--db） *)
@@ -272,7 +308,13 @@ let resolve t l ~extra =
     @ List.map (fun (lo, _, _, _) -> lo) !closed @ List.map (fun (lo, _, _) -> lo) !opens in
   let opened = List.map (fun (lo, fmt, per) ->
       lo, List.fold_left (fun m x -> if x > lo then min m x else m) max_int stops, fmt, per) !opens in
-  { names; notes; ranges = List.sort compare (!closed @ opened); cuts }
+  let smcs = Hashtbl.create 16 in
+  List.iter (fun (ln, a, w, tmpl) ->
+      Hashtbl.replace smcs (key_of_loc l ln a) (key_of_loc l ln w, tmpl)) t.smcs;
+  { names; notes; ranges = List.sort compare (!closed @ opened); cuts;
+    entries = List.map (fun (ln, a) -> key_of_loc l ln a) t.entries;
+    jtbls = List.map (fun (ln, a, sz, n) -> key_of_loc l ln a, sz, n) t.jtbls;
+    smcs }
 
 (* ---- 命令のオペランド ---- *)
 
@@ -527,15 +569,25 @@ let run t ?(asm = false) ?(auto = true) ?(bank_files = false) ?org ?mapper ?(def
           | Some h when ins' = ins || fst ins = "in" || fst ins = "out" -> h
           | _ -> "" in
         let text = show ~z:asm (Ins ins') in
+        let smc = Hashtbl.find_opt r.smcs k in
         if asm then begin
           (* 本物の ZMA（1.0.19）には im がないので、バイトで書いて、命令はコメントに残す *)
           let text, note =
             if fst ins = "im" then
               Printf.sprintf "    defb 0x%02x,0x%02x" (Char.code rom.[p]) (Char.code rom.[p + 1]), show_ins ins
             else text, note in
+          (* 自己書き換えの命令は、組み立て直せるよう命令のまま出し、テンプレートはコメントに残す *)
+          let note = match smc with
+            | Some (_, tmpl) -> (if note = "" then "" else note ^ "  ") ^ "SMC: " ^ tmpl
+            | None -> note in
           row k p n text (hex p n ^ (if note = "" then "" else "  " ^ note))
         end
-        else row k p n text note
+        else (match smc with
+          (* 読むための形では、リテラルでなくテンプレートで出す。もとの命令は注記に残す *)
+          | Some (_, tmpl) ->
+            row k p n ("    " ^ tmpl)
+              ((if note = "" then "" else note ^ "  ") ^ "自己書き換え（もとは " ^ show_ins ins ^ "）")
+          | None -> row k p n text note)
       | Code _ -> ()
       | Bad (p, s) ->
         let k = key_at s p in
@@ -801,6 +853,8 @@ let extract ?(old = "") src =
     if !layouts <> [] then List.rev !layouts
     else List.filter (fun t -> List.mem (fst (cut t)) [ "org"; "mapper"; "bank" ]) old_lines in
   List.iter (fun t -> pr "%s\n" t) layouts;
+  (* 入口・跳び表・自己書き換えは .asm からは取り出せないので、古い注釈の行をそのまま残す *)
+  List.iter (fun t -> if List.mem (fst (cut t)) [ "entry"; "jtbl"; "smc" ] then pr "%s\n" t) old_lines;
   List.iter (fun (a, n) -> pr "file    %s %s\n" (adr a) n) (List.sort_uniq compare !files);
   List.iter (fun (a, n) -> pr "label   %s %s\n" (adr a) n) (List.sort_uniq compare !labels);
   (* 同じ番地のコメントは、書いた順のまま *)

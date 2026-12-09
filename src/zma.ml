@@ -408,9 +408,9 @@ let parse ?(read = no_file) ?(defs = []) src =
   let lines = List.concat_map line ls in
   first lines, lines
 
-(* 組み立てる。戻り値は (org, 機械語, ラベルの表) *)
-let assemble ?(org = 0) ?read ?defs src =
+(* 組み立てる。戻り値は (org, 機械語, ラベルの表)。starts は Asm.assemble と同じ（命令の開始番地の収集） *)
+let assemble ?(org = 0) ?read ?defs ?starts src =
   let o, lines = parse ?read ?defs src in
   let org = Option.value o ~default:org in
-  let bin, syms = Asm.assemble ~org lines in
+  let bin, syms = Asm.assemble ~org ?starts lines in
   org, bin, syms

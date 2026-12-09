@@ -289,7 +289,8 @@ let rec eval look pc = function
      | "&&" -> t (x <> 0 && y <> 0) | "||" -> t (x <> 0 || y <> 0)
      | _ -> err "知らない演算: %s" o)
 
-let assemble ?(org = 0) lines =
+(* starts を渡すと、命令の開始番地をそこへ集める（逆アセンブルの検証用の ground truth） *)
+let assemble ?(org = 0) ?starts lines =
   let syms = Hashtbl.create 64 in
   let pass final =
     let buf = Buffer.create 1024 in
@@ -307,7 +308,9 @@ let assemble ?(org = 0) lines =
       (fun l ->
         at := pc ();
         match l with
-        | Ins (op, args) -> List.iter byte (enc v (pc ()) (op, args))
+        | Ins (op, args) ->
+          (if final then Option.iter (fun r -> r := pc () :: !r) starts);
+          List.iter byte (enc v (pc ()) (op, args))
         | Label l ->
           if (not final) && Hashtbl.mem syms l then err "ラベルが重複: %s" l;
           Hashtbl.replace syms l (pc ())

@@ -224,6 +224,8 @@ C:\hlang\hlc.exe main.hl
 | `-r800` | 掛け算に R800 の命令（`mulub`、`muluw`）を使う。Z80 では動かない |
 | `hlc file.rom --dis` | 機械語を ZMA の書き方で逆アセンブルする |
 | `hlc file.rom --dis --ann file.hla [--asm]` | ラベル・コメント・データの形式を書いた注釈つきで逆アセンブルする。`--asm` は組み立て直せる形（[docs/13-annotations.md](docs/13-annotations.md)） |
+| `hlc file.bin --reach [--ann file.hla] [--entry 番地]` | 入口（注釈の `entry`、`--entry`、無ければ ROM 先頭と rst の先）から call / jp / jr / djnz / 条件分岐を辿り、コードとデータを分ける。競合、解決できない間接分岐、ROM の外への参照、自己書き換え（`smc`）、未到達の範囲を報告する。ジャンプ表は注釈の `jtbl` で宣言（[docs/13-annotations.md](docs/13-annotations.md)） |
+| `hlc file.asm --truth 表.txt` | 組み立て時に命令の開始番地の正解表を書く。`--reach` と併用すると見落としと誤検出を数える |
 | `hlc extract file.asm file.hla` | 編集した `--asm` の出力から注釈を取り出す |
 | `hlc rename 旧 新 ファイル...` | ラベル名を変える |
 | `hlc split file.asm フォルダ` / `hlc join フォルダ file.asm` | 区切りでファイルに分ける／1 本に戻す |
@@ -236,6 +238,7 @@ C:\hlang\hlc.exe main.hl
 | `hlcc ... -Ipath` | `#include "..."` を探す場所を足す |
 | `hlcc ... -DNAME`、`-DNAME=値` | `#define` と同じ（値を省くと 1）。`#ifdef` の切り替えに使う |
 | `hlcc ... -com` | MSX-DOS の `.COM`（0x100 から）を作る。`#include <stdio.h>` の `printf`、`puts`、`putchar` が使える |
+| `hlcc ... -org 番地 [-ram 番地]` | 番地から置く素のバイナリ（`.bin`）を作る。ヘッダはなく、`start` は変数を整えて `main` を呼び、`ret` で戻る。変数は `-ram`（既定 0xe000）から |
 | `-sms`、`-O0`、`-r800`、`--run`、`--asm`、`--list`、`--syms` | `hlc` と同じ |
 | `hlcc ... -megarom -bank a.bin -bank b.bin` | メガロム（ASCII8）を作る。プログラムは 0x4000〜0x9fff（24KB）、`-bank` のファイルは 8KB ごとのバンク（3 番から）として後ろに足す。openMSX では `-romtype ASCII8` を付ける |
 
